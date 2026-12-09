@@ -1,25 +1,35 @@
+"""Single-input Mamdani FIS for a project-specific CO monitoring priority."""
 import numpy as np
 
+LEVELS = ["Rendah", "Terpantau", "Meningkat", "Tinggi", "Sangat tinggi"]
+ACTIONS = ["Catat hasil pemantauan rutin.", "Amati tren pada jam berikutnya.",
+           "Bandingkan hasil dengan pengukuran referensi.", "Prioritaskan verifikasi pengukuran.",
+           "Segera periksa sensor dan ulangi pengukuran referensi."]
+IN_CENTERS = [0., 2., 4., 7., 10.]
+OUT_CENTERS = [0., 25., 50., 75., 100.]
+GRID = np.linspace(0., 100., 201)
+
+
+def memberships(values, centers):
+    v = np.asarray(values, dtype=float)
+    if not np.isfinite(v).all():
+        raise ValueError("Masukan fuzzy harus berupa angka hingga.")
+    c = np.array(centers)
+    # Linear partitions with shoulders at the two ends.
+    return np.stack([np.interp(v, c, row) for row in np.eye(len(c))], axis=-1)
+
+
+def fuzzy_detail(co):
+    if not np.isfinite(co) or co < 0:
+        raise ValueError("Konsentrasi CO harus berupa angka nonnegatif.")
+    degrees = memberships(float(co), IN_CENTERS)
+    consequent = memberships(GRID, OUT_CENTERS)
+    aggregate = np.minimum(degrees, consequent).max(axis=1)
+    score = float(np.trapezoid(GRID * aggregate, GRID) / np.trapezoid(aggregate, GRID))
+    idx = int(np.argmin(abs(np.array(OUT_CENTERS) - score)))
+    return score, idx, degrees, aggregate
+
+
 def compute_fuzzy_risk(co_value):
-    co_val = np.clip(float(co_value), 0.0, 15.0)
-    
-    very_low  = max(0.0, min(1.0, (3.0 - co_val) / 3.0)) if co_val <= 3.0 else 0.0
-    low       = max(0.0, min((co_val - 1.5)/2.0, (5.5 - co_val)/2.0)) if 1.5 <= co_val <= 5.5 else 0.0
-    medium    = max(0.0, min((co_val - 4.0)/2.5, (9.0 - co_val)/2.5)) if 4.0 <= co_val <= 9.0 else 0.0
-    high      = max(0.0, min((co_val - 7.5)/2.5, (12.5 - co_val)/2.5)) if 7.5 <= co_val <= 12.5 else 0.0
-    very_high = max(0.0, min((co_val - 11.0)/2.0, 1.0)) if co_val >= 11.0 else 0.0
-    
-    risk_score = (very_low * 12.5 + low * 35.0 + medium * 60.0 + high * 78.0 + very_high * 93.0) / (
-        very_low + low + medium + high + very_high + 1e-6
-    )
-    
-    if risk_score < 22:
-        return risk_score, "Good", "🟢", "Kualitas udara sangat baik. Aman untuk beraktivitas di luar ruangan."
-    elif risk_score < 48:
-        return risk_score, "Moderate", "🟡", "Kualitas udara dapat diterima. Kelompok sensitif disarankan mengurangi aktivitas fisik berat."
-    elif risk_score < 68:
-        return risk_score, "Unhealthy", "🟠", "Kualitas udara tidak sehat bagi kelompok sensitif. Gunakan masker jika di luar."
-    elif risk_score < 86:
-        return risk_score, "Very Unhealthy", "🔴", "Kualitas udara sangat tidak sehat. Hindari aktivitas luar ruangan."
-    else:
-        return risk_score, "Hazardous", "🟣", "Tingkat BAHAYA! Seluruh populasi wajib beraktivitas di dalam ruangan."
+    score, idx, _, _ = fuzzy_detail(float(co_value))
+    return score, LEVELS[idx], ["🟢", "🟡", "🟠", "🔴", "🟣"][idx], ACTIONS[idx]

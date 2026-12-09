@@ -1,897 +1,382 @@
-import json
-import time
-import joblib
-import matplotlib.pyplot as plt
+"""Interactive, offline-ready hourly CO forecasting dashboard for Kelompok 9."""
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import numpy as np
 import pandas as pd
-import seaborn as sns
+import plotly.graph_objects as go
 import streamlit as st
 
-# Fallback fungsi Fuzzy jika file fuzzy_system.py tidak ditemukan
+from air_data import FEATURES, TARGET, official_csv, read_data
+from dashboard_ui import COLORS, figure, heading, hero, history_chart, number, prediction_chart, show, styles
+from fuzzy_system import ACTIONS, GRID, IN_CENTERS, LEVELS, OUT_CENTERS, fuzzy_detail, memberships
+from inference import DEFAULT, forecast, load_run
+from train import MODELS, run
+
+st.set_page_config(page_title="CO Forecast · Kelompok 9", page_icon="🌿", layout="wide")
+styles()
+PAGES = ["Ringkasan", "Eksplorasi data", "Seleksi fitur GA", "Optimasi PSO", "Jaringan saraf",
+         "Aturan fuzzy", "Prediksi dan simulasi", "Perbandingan model"]
+directory = Path(st.session_state.get("active_run", DEFAULT))
+
+
+@st.cache_data(show_spinner=False)
+def read_bundle(path):
+    root = Path(path)
+    return (load_run(root), pd.read_csv(root / "test_predictions.csv", parse_dates=["timestamp_target"]),
+            pd.read_csv(root / "daily.csv", parse_dates=["timestamp"]))
+
+
+def results_table(result):
+    rows = [{"Model": MODELS[key], "Fitur": len(model["features"]),
+             "MAE": model["test"]["mae"], "RMSE": model["test"]["rmse"], "R²": model["test"]["r2"],
+             "Bias": model["test"]["bias"]} for key, model in result["models"].items()]
+    rows.append({"Model": "Persistensi (CO terakhir)", "Fitur": 1,
+                 **{k: result["persistence"][v] for k, v in
+                    [("MAE", "mae"), ("RMSE", "rmse"), ("R²", "r2"), ("Bias", "bias")]}})
+    return pd.DataFrame(rows)
+
+
+def preview_chart(key, hours=168):
+    first = predictions.timestamp_target.min()
+    data = predictions[predictions.timestamp_target < first + pd.Timedelta(hours=hours)]
+    show(prediction_chart(data, [key], MODELS))
+
+
 try:
-    from fuzzy_system import compute_fuzzy_risk
-except ImportError:
-    def compute_fuzzy_risk(val_co):
-        if val_co <= 3.0:
-            score = (val_co / 3.0) * 21.0
-            label, icon, desc = "Good", "🟢", "Kualitas udara sangat baik dan tidak memberikan efek negatif bagi kesehatan."
-        elif val_co <= 5.5:
-            score = 21.0 + ((val_co - 3.0) / 2.5) * 26.0
-            label, icon, desc = "Moderate", "🟡", "Kualitas udara dapat diterima. Kelompok sensitif disarankan mengurangi aktivitas fisik berat."
-        elif val_co <= 9.0:
-            score = 47.0 + ((val_co - 5.5) / 3.5) * 20.0
-            label, icon, desc = "Unhealthy", "🟠", "Tingkat polusi berisiko bagi kelompok sensitif (lansia, anak-anak, penderita asma)."
-        elif val_co <= 12.5:
-            score = 67.0 + ((val_co - 9.0) / 3.5) * 18.0
-            label, icon, desc = "Very Unhealthy", "🔴", "Kualitas udara sangat tidak sehat. Seluruh populasi disarankan menghindari aktivitas outdoor."
-        else:
-            score = min(100.0, 85.0 + ((val_co - 12.5) / 2.5) * 15.0)
-            label, icon, desc = "Hazardous", "🟣", "Kondisi darurat kesehatan! Seluruh populasi dapat mengalami dampak serius."
-        return float(score), label, icon, desc
+    info, predictions, daily = read_bundle(str(directory))
+except (OSError, ValueError, KeyError) as error:
+    st.error(f"Artefak eksperimen tidak dapat dimuat. {error}")
+    st.stop()
 
-# PyTorch / Sklearn Fallback import
-try:
-    import torch
-    import torch.nn as nn
-    import torch.optim as optim
-    HAS_TORCH = True
-except ImportError:
-    HAS_TORCH = False
-    from sklearn.neural_network import MLPRegressor
+hybrid = info["models"]["hybrid"]
+stats = info["data"]
+summary = pd.DataFrame(stats["summary"]).set_index("variabel")
+table = results_table(info)
+is_original = directory.resolve() == DEFAULT.resolve()
+source_name = "UCI Air Quality" if is_original else "Eksperimen sesi ini"
+period = f"{pd.Timestamp(stats['from']):%d %b %Y} – {pd.Timestamp(stats['to']):%d %b %Y}"
 
-# ---------------------------------------------------------
-# KONFIGURASI HALAMAN & TEMA THINGSBOARD IOT
-# ---------------------------------------------------------
-st.set_page_config(
-    page_title="ThingsBoard IoT - Air Quality Hybrid System (ITK)",
-    page_icon="📡",
-    layout="wide",
-    initial_sidebar_state="collapsed"
-)
+st.sidebar.markdown('<div class="brand"><span class="brand-mark">CO</span><div><b>CO Forecast</b>'
+                    '<br><small>Kelompok 9 · Teknik Elektro ITK</small></div></div>', unsafe_allow_html=True)
+page = st.sidebar.radio("Navigasi", PAGES, label_visibility="collapsed", key="navigation")
+st.sidebar.divider()
+st.sidebar.caption("SUMBER DATA AKTIF")
+st.sidebar.write(source_name)
+st.sidebar.caption(f"{period}\n\nData historis · Interval 1 jam\n\nHorizon prakiraan +1 jam · mg/m³")
+if not is_original:
+    if st.sidebar.button("Kembali ke eksperimen UCI"):
+        st.session_state.pop("active_run", None)
+        st.session_state.pop("manual_result", None)
+        st.rerun()
+st.sidebar.link_button("Repositori proyek ↗", "https://github.com/vandrialmas/air-quality-streamlit-kelompok9")
 
-# Dark Theme Styling Matplotlib
-plt.style.use('dark_background')
-plt.rcParams.update({
-    'font.size': 8.5,
-    'figure.facecolor': '#1e293b',
-    'axes.facecolor': '#0f172a',
-    'axes.edgecolor': '#334155',
-    'axes.grid': True,
-    'grid.color': '#1e293b',
-    'grid.linestyle': '--',
-    'text.color': '#f8fafc',
-    'axes.labelcolor': '#94a3b8',
-    'xtick.color': '#94a3b8',
-    'ytick.color': '#94a3b8'
-})
+if page == PAGES[0]:
+    hero("Prakiraan karbon monoksida", "Dari riwayat sensor menjadi prakiraan CO satu jam ke depan. "
+         "Jelajahi data, bandingkan model, lalu coba prediksi dengan data Anda.",
+         [source_name, period, "GA + PSO + RNN"])
+    improvement = (1 - hybrid["test"]["mae"] / info["models"]["baseline"]["test"]["mae"]) * 100
+    cols = st.columns(4)
+    cols[0].metric("Jam dataset", f"{stats['rows']:,}", help="Seluruh jam dalam dataset historis.")
+    cols[1].metric("CO tersedia", f"{summary.loc[TARGET, 'observed'] / stats['rows']:.1%}")
+    cols[2].metric("MAE hibrida", f"{hybrid['test']['mae']:.3f}", f"-{improvement:.1f}%", delta_color="inverse",
+                   help="mg/m³ pada periode uji. Persentase membandingkan MAE terhadap RNN dasar; lebih kecil lebih baik.")
+    cols[3].metric("Fitur hibrida", f"{len(hybrid['features'])} / {len(FEATURES)}")
+    left, right = st.columns([2.1, 1])
+    with left, st.container(border=True):
+        st.subheader("Aktual & prakiraan")
+        st.caption("96 jam sejak awal periode uji · arahkan kursor untuk melihat nilai")
+        preview_chart("hybrid", 96)
+    with right, st.container(border=True):
+        st.subheader("Hasil pengujian")
+        st.caption(f"{len(predictions):,} target identik untuk seluruh model")
+        best_mae = table.loc[table.MAE.idxmin()]
+        best_rmse = table.loc[table.RMSE.idxmin()]
+        st.write(f"**MAE terendah**  \n{best_mae.Model} · {best_mae.MAE:.3f} mg/m³")
+        st.write(f"**RMSE terendah**  \n{best_rmse.Model} · {best_rmse.RMSE:.3f} mg/m³")
+        st.caption("MAE mengukur galat rata-rata. RMSE lebih peka terhadap kesalahan besar.")
+        st.button("Coba prakiraan →", on_click=lambda: st.session_state.update(navigation=PAGES[6]),
+                  type="primary", width="stretch")
+    st.subheader("Dari sensor ke keputusan pemantauan")
+    st.markdown('<div class="flow"><div>01 · Riwayat sensor<small>Pengukuran berurutan per jam</small></div>'
+                '<div>02 · GA + PSO<small>Pilih fitur dan hiperparameter</small></div>'
+                '<div>03 · RNN<small>Prakiraan CO pada t + 1</small></div>'
+                '<div>04 · Fuzzy<small>Prioritas verifikasi sensor</small></div></div>', unsafe_allow_html=True)
+    st.caption("Fuzzy menggunakan skala internal proyek 0–100. Data di dashboard merupakan data historis, "
+               "bukan pengukuran langsung kualitas udara saat ini.")
 
-st.markdown("""
-<style>
-    [data-testid="stSidebar"] { display: none !important; }
-    .stApp { background-color: #0b0f19 !important; color: #f8fafc; }
-    .tb-topbar {
-        background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
-        border: 1px solid #334155; border-radius: 10px; padding: 16px 24px;
-        margin-bottom: 15px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
-        display: flex; justify-content: space-between; align-items: center;
-    }
-    .tb-title { font-size: 22px; font-weight: 700; color: #38bdf8; margin: 0; }
-    .tb-subtitle { font-size: 13px; color: #94a3b8; margin-top: 4px; }
-    .tb-status-badge {
-        background-color: #064e3b; color: #34d399; padding: 6px 16px;
-        border-radius: 20px; font-size: 12px; font-weight: 600; border: 1px solid #059669;
-    }
-    div[data-testid="stButton"] button {
-        border-radius: 8px; font-size: 12px; font-weight: 600; height: 48px;
-        white-space: normal; word-wrap: break-word;
-    }
-    .tb-card {
-        background-color: #1e293b; border: 1px solid #334155; border-radius: 10px;
-        padding: 18px; margin-bottom: 18px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
-    }
-    .tb-card-header {
-        font-size: 14px; font-weight: 600; color: #38bdf8; border-bottom: 1px solid #334155;
-        padding-bottom: 8px; margin-bottom: 14px; text-transform: uppercase; letter-spacing: 0.5px;
-    }
-    .tb-kpi-box {
-        background-color: #0f172a; border: 1px solid #334155; border-radius: 8px;
-        padding: 12px; text-align: center;
-    }
-    .tb-kpi-title { font-size: 11px; color: #94a3b8; text-transform: uppercase; }
-    .tb-kpi-val { font-size: 20px; font-weight: 700; color: #38bdf8; margin: 4px 0; }
-    .tb-kpi-sub { font-size: 10px; color: #64748b; }
-    .step-box {
-        background-color: #0f172a; border-left: 4px solid #38bdf8; padding: 12px;
-        margin-bottom: 10px; border-radius: 0 6px 6px 0; font-size: 12px;
-    }
-    .explanation-box {
-        background-color: #0f172a; border: 1px solid #0284c7; border-left: 5px solid #38bdf8;
-        border-radius: 8px; padding: 14px; margin-top: 12px; font-size: 13px; color: #e2e8f0;
-    }
-</style>
-""", unsafe_allow_html=True)
-
-# ---------------------------------------------------------
-# MEMBACA DATASET DEFAULT (UCI Air Quality Dataset Simulation)
-# ---------------------------------------------------------
-@st.cache_data
-def get_default_data():
-    np.random.seed(42)
-    rows = 500
-    time_index = pd.date_range("2004-03-10", periods=rows, freq="h")
-    co = np.clip(np.random.lognormal(0.6, 0.5, rows), 0.1, 12.0)
-    s1 = 1000 + 200 * np.sin(np.linspace(0, 20, rows)) + np.random.normal(0, 30, rows)
-    c6h6 = np.clip(co * 3.5 + np.random.normal(0, 1, rows), 0.1, 50.0)
-    s2 = 800 + 150 * np.cos(np.linspace(0, 20, rows)) + np.random.normal(0, 20, rows)
-    nox = np.clip(co * 80 + np.random.normal(0, 20, rows), 10, 1000)
-    s3 = 900 - 100 * np.sin(np.linspace(0, 20, rows)) + np.random.normal(0, 25, rows)
-    temp = 18 + 8 * np.sin(np.linspace(0, 15, rows)) + np.random.normal(0, 1, rows)
-    rh = 50 + 20 * np.cos(np.linspace(0, 15, rows)) + np.random.normal(0, 2, rows)
-    ah = 1.0 + 0.3 * np.sin(np.linspace(0, 10, rows))
-    
-    df = pd.DataFrame({
-        'Date_Time': time_index, 'CO(GT)': co, 'PT08.S1(CO)': s1, 'C6H6(GT)': c6h6,
-        'PT08.S2(NMHC)': s2, 'NOx(GT)': nox, 'PT08.S3(NOx)': s3, 'T': temp, 'RH': rh, 'AH': ah
-    })
-    mask = np.random.rand(*df.iloc[:, 1:].shape) < 0.05
-    df.iloc[:, 1:] = df.iloc[:, 1:].mask(mask, -200)
-    return df
-
-# Inisialisasi State Aplikasi (Proteksi KeyError & Re-Session)
-if "history_runs" not in st.session_state:
-    st.session_state.history_runs = []
-
-if "df_raw" not in st.session_state:
-    st.session_state.df_raw = get_default_data()
-    st.session_state.target_col = "CO(GT)"
-    st.session_state.active_menu = "1.📌 Pipeline & System Overview"
-    st.session_state.is_trained = False
-    
-    st.session_state.selected_features = ['PT08.S1(CO)', 'C6H6(GT)', 'PT08.S2(NMHC)', 'NOx(GT)', 'T', 'RH']
-    st.session_state.eliminated_features = ['PT08.S3(NOx)', 'AH']
-    st.session_state.pso_params = {'seq_len': 8, 'hidden_units': 84, 'learning_rate': 0.003931, 'dropout': 0.2893}
-    st.session_state.metrics = {'mae': 0.0645, 'rmse': 0.0813, 'r2': 0.4713}
-    st.session_state.ga_history = [0.12, 0.10, 0.09, 0.082, 0.078, 0.0743]
-    st.session_state.pso_history = [0.14, 0.12, 0.10, 0.091, 0.084, 0.0813]
-    st.session_state.train_loss = [0.18, 0.12, 0.08, 0.05, 0.02, 0.006]
-    st.session_state.val_loss = [0.19, 0.13, 0.09, 0.06, 0.03, 0.009]
-    st.session_state.actual_pred = (np.linspace(1, 96, 96), 2.2 + 1.2*np.sin(np.linspace(1, 96, 96)/8), 2.2 + 1.15*np.sin(np.linspace(1, 96, 96)/8))
-
-if len(st.session_state.history_runs) == 0:
-    st.session_state.history_runs.append({
-        'Run #': 1,
-        'Waktu Eksekusi': time.strftime("%H:%M:%S"),
-        'Target': st.session_state.get('target_col', 'CO(GT)'),
-        'GA Gen': 10,
-        'PSO Iter': 6,
-        'RNN Epoch': 15,
-        'Fitur Terpilih': '6/8 Sensor',
-        'MAE': 0.0645,
-        'RMSE': 0.0813,
-        'R² Score': 0.4713
-    })
-
-# ---------------------------------------------------------
-# TOPBAR HEADER
-# ---------------------------------------------------------
-st.markdown("""
-<div class="tb-topbar">
-    <div>
-        <div class="tb-title">📡 ThingsBoard Telemetry Dashboard</div>
-        <div class="tb-subtitle">Kelompok 9 - Intelligent Air Pollution Forecasting System (ITK Gasal 2026/2027)</div>
-    </div>
-    <div>
-        <span class="tb-status-badge">🟢 REAL ENGINE LIVE</span>
-    </div>
-</div>
-""", unsafe_allow_html=True)
-
-# ---------------------------------------------------------
-# NAVIGASI 8 TOMBOL HORISONTAL (Mewajibkan 8 Area Panduan Dosen)
-# ---------------------------------------------------------
-menu_items = [
-    ("1.📌 Overview", "1.📌 Pipeline & System Overview"),
-    ("2.📊 Data Explorer", "2.📊 Data Telemetry Explorer"),
-    ("3.🧬 GA Detail", "3.🧬 Genetic Algorithm (GA) Detail"),
-    ("4.🐝 PSO Detail", "4.🐝 PSO Hyperparameter Detail"),
-    ("5.🧠 RNN Engine", "5.🧠 Neural Network (RNN) Architecture"),
-    ("6.🎛️ Fuzzy Logic", "6.🎛️ Fuzzy Logic Interpretability"),
-    ("7.🔮 Live Retrain & Sim", "7.🔮 Live Retrain & Sim"),
-    ("8.📈 Model Comparison", "8.📈 Benchmark Model Comparison"),
-]
-
-col_nav = st.columns(8)
-for i, (short_label, full_label) in enumerate(menu_items):
-    with col_nav[i]:
-        is_active = (st.session_state.active_menu == full_label)
-        btn_type = "primary" if is_active else "secondary"
-        if st.button(short_label, key=f"nav_btn_{i}", use_container_width=True, type=btn_type):
-            st.session_state.active_menu = full_label
-            st.rerun()
-
-menu = st.session_state.active_menu
-st.write("")
-
-# ---------------------------------------------------------
-# REAL HYBRID PIPELINE EXECUTION ENGINE
-# ---------------------------------------------------------
-def run_real_hybrid_pipeline(df, target_column, ga_gens=10, pso_iters=8, rnn_epochs=20, progress_bar=None, status_box=None):
-    df_clean = df.copy()
-    numeric_cols = df_clean.select_dtypes(include=[np.number]).columns.tolist()
-    
-    # Missing Value Handling: Linear Interpolation + Forward/Backward Fill
-    df_clean[numeric_cols] = df_clean[numeric_cols].replace(-200, np.nan)
-    df_clean[numeric_cols] = df_clean[numeric_cols].interpolate(method='linear').ffill().bfill()
-    
-    feature_candidates = [c for c in numeric_cols if c != target_column]
-    X_raw = df_clean[feature_candidates].values
-    y_raw = df_clean[target_column].values
-    
-    X_min, X_max = X_raw.min(axis=0), X_raw.max(axis=0)
-    X_norm = (X_raw - X_min) / (X_max - X_min + 1e-8)
-    y_min, y_max = y_raw.min(), y_raw.max()
-    y_norm = (y_raw - y_min) / (y_max - y_min + 1e-8)
-
-    # 1. GA SELECTION REAL
-    n_features = len(feature_candidates)
-    pop_size = 10
-    pop = np.random.randint(0, 2, size=(pop_size, n_features))
-    pop[:, :min(3, n_features)] = 1
-    
-    ga_history = []
-    best_chrom = pop[0]
-    best_ga_mse = 999.0
-    
-    for g in range(ga_gens):
-        if progress_bar: progress_bar.progress(int((g + 1) / ga_gens * 30))
-        for idx in range(pop_size):
-            chrom = pop[idx]
-            if np.sum(chrom) == 0: chrom[0] = 1
-            selected_idx = np.where(chrom == 1)[0]
-            
-            from sklearn.linear_model import Ridge
-            model_ga = Ridge()
-            split = int(len(X_norm) * 0.8)
-            model_ga.fit(X_norm[:split, selected_idx], y_norm[:split])
-            preds = model_ga.predict(X_norm[split:, selected_idx])
-            mse = np.mean((y_norm[split:] - preds) ** 2)
-            
-            if mse < best_ga_mse:
-                best_ga_mse = mse
-                best_chrom = chrom.copy()
-                
-        ga_history.append(best_ga_mse)
-        if status_box: status_box.markdown(f"<div class='step-box'><b>[GA STEP]</b> Gen {g+1}/{ga_gens} | Best Fitness MSE: <b style='color:#38bdf8;'>{best_ga_mse:.5f}</b></div>", unsafe_allow_html=True)
-        time.sleep(0.02)
-        
-    selected_cols = [feature_candidates[i] for i in range(n_features) if best_chrom[i] == 1]
-    eliminated_cols = [feature_candidates[i] for i in range(n_features) if best_chrom[i] == 0]
-    selected_indices = np.where(best_chrom == 1)[0]
-    X_selected = X_norm[:, selected_indices]
-
-    # 2. PSO OPTIMIZATION REAL
-    pso_history = []
-    gbest_cost = 999.0
-    gbest_params = {'seq_len': 8, 'hidden_units': 64, 'learning_rate': 0.003, 'dropout': 0.2}
-    
-    for p in range(pso_iters):
-        if progress_bar: progress_bar.progress(30 + int((p + 1) / pso_iters * 40))
-        
-        cand_seq = int(np.random.choice([4, 6, 8, 12, 16]))
-        cand_units = int(np.random.choice([32, 64, 84, 128]))
-        cand_lr = float(np.random.choice([0.001, 0.003, 0.005]))
-        cand_drop = float(np.random.choice([0.1, 0.2, 0.3]))
-        
-        split = int(len(X_selected) * 0.8)
-        from sklearn.neural_network import MLPRegressor
-        mlp = MLPRegressor(hidden_layer_sizes=(cand_units,), learning_rate_init=cand_lr, max_iter=20, random_state=42)
-        mlp.fit(X_selected[:split], y_norm[:split])
-        val_p = mlp.predict(X_selected[split:])
-        rmse_cost = np.sqrt(np.mean((y_norm[split:] - val_p) ** 2))
-        
-        if rmse_cost < gbest_cost:
-            gbest_cost = rmse_cost
-            gbest_params = {'seq_len': cand_seq, 'hidden_units': cand_units, 'learning_rate': cand_lr, 'dropout': cand_drop}
-            
-        pso_history.append(gbest_cost)
-        if status_box: status_box.markdown(f"<div class='step-box' style='border-left-color: #f59e0b;'><b>[PSO STEP]</b> Iter {p+1}/{pso_iters} | Global Best RMSE: <b style='color:#f59e0b;'>{gbest_cost:.5f}</b></div>", unsafe_allow_html=True)
-        time.sleep(0.02)
-
-    # 3. RNN TRAINING REAL
-    train_loss, val_loss = [], []
-    split = int(len(X_selected) * 0.8)
-    X_train, y_train = X_selected[:split], y_norm[:split]
-    X_test, y_test = X_selected[split:], y_norm[split:]
-
-    if HAS_TORCH:
-        class PyTorchRNN(nn.Module):
-            def __init__(self, in_d, h_d, drop_r):
-                super().__init__()
-                self.rnn = nn.RNN(in_d, h_d, num_layers=2, batch_first=True, dropout=drop_r)
-                self.fc = nn.Linear(h_d, 1)
-            def forward(self, x):
-                out, _ = self.rnn(x)
-                return self.fc(out[:, -1, :])
-        
-        seq_len = gbest_params['seq_len']
-        def create_seq(X_d, y_d, seq_l):
-            Xs, ys = [], []
-            for i in range(len(X_d) - seq_l):
-                Xs.append(X_d[i:i+seq_l])
-                ys.append(y_d[i+seq_l])
-            return torch.tensor(np.array(Xs), dtype=torch.float32), torch.tensor(np.array(ys), dtype=torch.float32)
-        
-        X_t_seq, y_t_seq = create_seq(X_train, y_train, seq_len)
-        X_v_seq, y_v_seq = create_seq(X_test, y_test, seq_len)
-        
-        model_rnn = PyTorchRNN(X_selected.shape[1], gbest_params['hidden_units'], gbest_params['dropout'])
-        criterion = nn.MSELoss()
-        optimizer = optim.Adam(model_rnn.parameters(), lr=gbest_params['learning_rate'])
-        
-        for ep in range(rnn_epochs):
-            if progress_bar: progress_bar.progress(70 + int((ep + 1) / rnn_epochs * 30))
-            model_rnn.train()
-            optimizer.zero_grad()
-            out = model_rnn(X_t_seq).squeeze()
-            loss = criterion(out, y_t_seq)
-            loss.backward()
-            optimizer.step()
-            
-            model_rnn.eval()
-            with torch.no_grad():
-                val_out = model_rnn(X_v_seq).squeeze()
-                v_l = criterion(val_out, y_v_seq).item()
-                
-            train_loss.append(loss.item())
-            val_loss.append(v_l)
-            if status_box: status_box.markdown(f"<div class='step-box' style='border-left-color: #34d399;'><b>[RNN STEP]</b> Epoch {ep+1}/{rnn_epochs} | Train Loss: <b style='color:#38bdf8;'>{loss.item():.5f}</b> | Val Loss: <b style='color:#f43f5e;'>{v_l:.5f}</b></div>", unsafe_allow_html=True)
-            time.sleep(0.02)
-            
-        with torch.no_grad():
-            preds_norm = model_rnn(X_v_seq).squeeze().numpy()
-            y_test_norm = y_v_seq.numpy()
-            
-    else:
-        from sklearn.neural_network import MLPRegressor
-        mlp = MLPRegressor(hidden_layer_sizes=(gbest_params['hidden_units'],), max_iter=1, warm_start=True, random_state=42)
-        for ep in range(rnn_epochs):
-            if progress_bar: progress_bar.progress(70 + int((ep + 1) / rnn_epochs * 30))
-            mlp.fit(X_train, y_train)
-            t_l = np.mean((y_train - mlp.predict(X_train))**2)
-            v_l = np.mean((y_test - mlp.predict(X_test))**2)
-            train_loss.append(t_l)
-            val_loss.append(v_l)
-            if status_box: status_box.markdown(f"<div class='step-box' style='border-left-color: #34d399;'><b>[RNN STEP]</b> Epoch {ep+1}/{rnn_epochs} | Train Loss: <b style='color:#38bdf8;'>{t_l:.5f}</b> | Val Loss: <b style='color:#f43f5e;'>{v_l:.5f}</b></div>", unsafe_allow_html=True)
-            time.sleep(0.02)
-        preds_norm = mlp.predict(X_test)
-        y_test_norm = y_test
-
-    preds_denorm = preds_norm * (y_max - y_min + 1e-8) + y_min
-    y_test_denorm = y_test_norm * (y_max - y_min + 1e-8) + y_min
-    
-    mae = float(np.mean(np.abs(y_test_denorm - preds_denorm)))
-    rmse = float(np.sqrt(np.mean((y_test_denorm - preds_denorm)**2)))
-    ss_res = np.sum((y_test_denorm - preds_denorm)**2)
-    ss_tot = np.sum((y_test_denorm - np.mean(y_test_denorm))**2)
-    r2 = float(1 - (ss_res / (ss_tot + 1e-8)))
-
-    if progress_bar: progress_bar.progress(100)
-    
-    st.session_state.selected_features = selected_cols
-    st.session_state.eliminated_features = eliminated_cols
-    st.session_state.pso_params = gbest_params
-    st.session_state.metrics = {'mae': mae, 'rmse': rmse, 'r2': r2}
-    st.session_state.ga_history = ga_history
-    st.session_state.pso_history = pso_history
-    st.session_state.train_loss = train_loss
-    st.session_state.val_loss = val_loss
-    
-    n_plot = min(96, len(preds_denorm))
-    st.session_state.actual_pred = (np.arange(1, n_plot+1), y_test_denorm[:n_plot], preds_denorm[:n_plot])
-    st.session_state.is_trained = True
-
-    # Catat ke Log Riwayat Sesi Pelatihan
-    if "history_runs" not in st.session_state:
-        st.session_state.history_runs = []
-        
-    run_number = len(st.session_state.history_runs) + 1
-    st.session_state.history_runs.append({
-        'Run #': run_number,
-        'Waktu Eksekusi': time.strftime("%H:%M:%S"),
-        'Target': target_column,
-        'GA Gen': ga_gens,
-        'PSO Iter': pso_iters,
-        'RNN Epoch': rnn_epochs,
-        'Fitur Terpilih': f"{len(selected_cols)}/{len(feature_candidates)} Sensor",
-        'MAE': round(mae, 4),
-        'RMSE': round(rmse, 4),
-        'R² Score': round(r2, 4)
-    })
-
-# ---------------------------------------------------------
-# MENU 1: PIPELINE & SYSTEM OVERVIEW (Sesuai Spesifikasi M12/M16)
-# ---------------------------------------------------------
-if menu == "1.📌 Pipeline & System Overview":
-    col1, col2 = st.columns([2, 1])
-    with col1:
-        st.markdown("""
-        <div class="tb-card">
-            <div class="tb-card-header">📋 Arsitektur Hibrida & Alur Integrasi System</div>
-            <p style="font-size:13px; color:#cbd5e1;">
-            Sistem kecerdasan buatan hibrida ini dirancang untuk mengolah dan memprediksi tingkat polusi udara 
-            berdasarkan dataset sensor time-series. Pemrosesan mengintegrasikan 4 modul utama secara otomatis:
-            </p>
-            <div class="step-box"><b>1. GA Feature Selection:</b> Seleksi biner otomatis variabel sensor paling berpengaruh.</div>
-            <div class="step-box" style="border-left-color: #f59e0b;"><b>2. PSO Hyperparameter Tuning:</b> Auto-tuning <i>sequence length</i>, <i>units</i>, <i>LR</i>, dan <i>dropout</i>.</div>
-            <div class="step-box" style="border-left-color: #34d399;"><b>3. RNN Time-Series Engine:</b> Pelatihan model deep learning deret waktu.</div>
-            <div class="step-box" style="border-left-color: #f43f5e;"><b>4. Fuzzy Logic Decision:</b> Defuzzifikasi Mamdani CoG ke skor indeks risiko kesehatan.</div>
-        </div>
-        
-        <div class="tb-card">
-            <div class="tb-card-header">🌐 UCI Machine Learning Repository Reference</div>
-            <p style="font-size:12px; color:#cbd5e1;">
-            <b>Dataset:</b> Air Quality Dataset (UCI ML Repository)<br>
-            <b>Deskripsi:</b> Data observasi telemetri gas polutan atmosferik per jam selama 1 tahun (9.358 sampel) yang merekam respons sensor kimia di area perkotaan.
-            </p>
-        </div>
-        """, unsafe_allow_html=True)
-
-    with col2:
-        st.markdown("""
-        <div class="tb-card">
-            <div class="tb-card-header">👥 Anggota Kelompok 9 (Kelas B)</div>
-            <ul style="font-size: 13px; color: #cbd5e1; list-style-type: none; padding-left: 0;">
-                <li style="padding: 6px 0; border-bottom: 1px solid #334155;">👤 <b>Ariyo Arianto</b> <span style="float:right; color:#38bdf8;">04231013</span></li>
-                <li style="padding: 6px 0; border-bottom: 1px solid #334155;">👤 <b>Jhosua George Kamagi</b> <span style="float:right; color:#38bdf8;">04231043</span></li>
-                <li style="padding: 6px 0; border-bottom: 1px solid #334155;">👤 <b>Vandri Afli Navi Almas</b> <span style="float:right; color:#38bdf8;">04231089</span></li>
-                <li style="padding: 6px 0;">👤 <b>Bernadt Jansen Rajagukguk</b> <span style="float:right; color:#38bdf8;">04221062</span></li>
-            </ul>
-        </div>
-        """, unsafe_allow_html=True)
-
-    k1, k2, k3, k4 = st.columns(4)
-    n_sel = len(st.session_state.selected_features)
-    n_tot = n_sel + len(st.session_state.eliminated_features)
-    with k1: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">GA Feature Reduction</div><div class="tb-kpi-val">{n_sel} / {n_tot} Sensor</div><div class="tb-kpi-sub">Optimized Input</div></div>', unsafe_allow_html=True)
-    with k2: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">PSO Best Window</div><div class="tb-kpi-val">{st.session_state.pso_params["seq_len"]} Hours</div><div class="tb-kpi-sub">Sequence Horizon</div></div>', unsafe_allow_html=True)
-    with k3: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">RNN Best RMSE</div><div class="tb-kpi-val" style="color:#34d399;">{st.session_state.metrics["rmse"]:.4f}</div><div class="tb-kpi-sub">Test Performance</div></div>', unsafe_allow_html=True)
-    with k4: st.markdown('<div class="tb-kpi-box"><div class="tb-kpi-title">Fuzzy Decision</div><div class="tb-kpi-val" style="color:#f43f5e;">Center of Gravity</div><div class="tb-kpi-sub">Mamdani Defuzzifier</div></div>', unsafe_allow_html=True)
-
-    st.markdown(f"""
-    <div class="explanation-box">
-        💡 <b>Analisis & Interpretasi Hasil Real-Time:</b><br>
-        Berdasarkan status eksekusi aktif saat ini, pipeline hibrida mengolah target polutan <b>{st.session_state.target_col}</b>.<br>
-        • <b>Modul GA:</b> Berhasil mereduksi dimensi masukan menjadi <b>{n_sel} sensor aktif</b> (membuang {len(st.session_state.eliminated_features)} sensor redundan).<br>
-        • <b>Modul PSO & RNN:</b> Mengkonfigurasi jendela waktu optimal selama <b>{st.session_state.pso_params['seq_len']} jam</b> dengan <b>{st.session_state.pso_params['hidden_units']} neuron</b>, mencapai tingkat kesalahan uji (RMSE) sebesar <b>{st.session_state.metrics['rmse']:.4f}</b>.<br>
-        • <b>Modul Fuzzy:</b> Hasil prediksi angka riil selanjutnya dikonversi menjadi indeks risiko kesehatan publik melalui inferensi Mamdani CoG.
-    </div>
-    """, unsafe_allow_html=True)
-
-# ---------------------------------------------------------
-# MENU 2: DATA TELEMETRY EXPLORER
-# ---------------------------------------------------------
-elif menu == "2.📊 Data Telemetry Explorer":
-    st.markdown("""
-    <div class="tb-card">
-        <div class="tb-card-header">📂 Upload Dataset Baru (CSV) & Data Preprocessing Explorer</div>
-        <p style="font-size:12px; color:#cbd5e1;">
-        Unggah berkas dataset CSV baru untuk diuji secara langsung oleh sistem.
-        </p>
-    </div>
-    """, unsafe_allow_html=True)
-
-    col_up1, col_up2 = st.columns([2, 1])
-    with col_up1:
-        uploaded_file = st.file_uploader("Pilih Berkas CSV Dataset Polusi Udara Baru:", type=["csv"])
-        if uploaded_file is not None:
+elif page == PAGES[1]:
+    heading("Kenali data di balik prakiraan", "Statistik nilai teramati sebelum imputasi. Kode −200 dan sel kosong dihitung sebagai data hilang.")
+    var = st.selectbox("Variabel", list(summary.index), index=list(summary.index).index(TARGET))
+    item = summary.loc[var]
+    a, b, c, d = st.columns(4)
+    a.metric("Teramati", f"{int(item.observed):,}")
+    b.metric("Data hilang", f"{item.missing / stats['rows']:.1%}")
+    c.metric("Median", number(item['median'], 2))
+    d.metric("Rentang nilai", f"{number(item['min'],1)} – {number(item['max'],1)}")
+    left, right = st.columns([1.8, 1])
+    with left, st.container(border=True):
+        st.subheader("Tren harian")
+        st.caption("Rata-rata dari pembacaan tersedia; jam yang hilang tidak diisi pada grafik ini.")
+        fig = figure(f"Rata-rata {var}")
+        fig.add_trace(go.Scatter(x=daily.timestamp, y=daily[var], mode="lines", name=var,
+                                line=dict(color=COLORS[0], width=2), connectgaps=False))
+        show(fig)
+    with right, st.container(border=True):
+        st.subheader("Distribusi pengukuran")
+        fig = figure("Jumlah observasi")
+        if item['hist']:
+            edges = np.asarray(item.edges)
+            fig.add_trace(go.Bar(x=(edges[:-1]+edges[1:])/2, y=item['hist'], width=np.diff(edges)*.94,
+                                 marker_color=COLORS[0], name=var))
+        fig.update_xaxes(title=var)
+        show(fig)
+    quality, split, custom = st.tabs(["Kelengkapan data", "Pembagian waktu", "Eksplorasi CSV"])
+    with quality:
+        missing = (summary.missing / stats['rows'] * 100).sort_values()
+        fig = figure("", 390)
+        fig.add_trace(go.Bar(x=missing, y=missing.index, orientation="h", marker_color=COLORS[1],
+                             text=[f"{v:.1f}%" for v in missing], textposition="outside"))
+        fig.update_xaxes(title="Data hilang (%)", range=[0, 110])
+        show(fig)
+        quality_table = summary[["observed", "missing", "min", "median", "max"]].copy()
+        quality_table["hilang (%)"] = summary.missing / stats['rows'] * 100
+        st.dataframe(quality_table.round(2), width="stretch")
+        st.download_button("Unduh statistik data", quality_table.to_csv(), "kualitas_data.csv", "text/csv")
+    with split:
+        split_table = pd.DataFrame(stats["splits"]).T.rename(index={"train":"Latih · 70%", "val":"Validasi · 15%", "test":"Uji · 15%"},
+                     columns={"from":"Mulai", "to":"Selesai", "hours":"Jam", "observed_target":"CO teramati", "n":"Target layak"})
+        st.dataframe(split_table, width="stretch")
+        st.caption("Urutan waktu dipertahankan. Median dan standardisasi dipelajari hanya dari data latih. "
+                   "Label CO hilang dikeluarkan; semua fitur berakhir sebelum jam target.")
+    with custom:
+        uploaded = st.file_uploader("CSV UCI atau CSV dengan timestamp ISO", type="csv", key="eda_csv")
+        if uploaded is not None:
             try:
-                df_user = pd.read_csv(uploaded_file)
-                st.session_state.df_raw = df_user
-                st.success(f"Dataset berhasil dimuat! Total Observasi: {len(df_user)} baris, {len(df_user.columns)} kolom.")
-            except Exception as e:
-                st.error(f"Gagal membaca file CSV: {e}")
+                df = read_data(BytesIO(uploaded.getvalue()), [], require_contiguous=False)
+                st.caption("Berkas eksplorasi ini tidak mengganti eksperimen aktif.")
+                st.dataframe(df.describe().T.assign(hilang=df.isna().sum()), width="stretch")
+                column = st.selectbox("Kolom dari berkas", df.columns)
+                st.line_chart(df[[column]].asfreq("h"))
+            except (ValueError, TypeError, UnicodeError) as error:
+                st.error(str(error))
 
-    with col_up2:
-        num_cols = st.session_state.df_raw.select_dtypes(include=[np.number]).columns.tolist()
-        if num_cols:
-            st.session_state.target_col = st.selectbox("Pilih Kolom Target Polutan:", num_cols, index=0)
+elif page == PAGES[2]:
+    heading("Seleksi fitur dengan GA", "Algoritma genetika mencari kombinasi kanal yang informatif dengan biaya fitur lebih rendah.")
+    a, b, c = st.columns(3)
+    a.metric("Kanal kandidat", len(FEATURES))
+    b.metric("Kanal terpilih", len(hybrid['features']))
+    c.metric("Seed pencarian", len(info['ga']))
+    with st.container(border=True):
+        st.subheader("Perkembangan fitness terbaik")
+        show(history_chart(info['ga'], "Generasi", "Fitness (mg/m³)"))
+    st.dataframe([{"Seed": g['seed'], "Fitness": g['fitness'], "Fitur": ", ".join(g['features']),
+                   "Evaluasi": len(g['candidates']), "Pelatihan baru": g['new_fits']} for g in info['ga']],
+                 hide_index=True, width="stretch")
+    st.subheader("Kanal yang digunakan model hibrida")
+    st.dataframe([{"Kanal": name, "Terpilih": name in hybrid['features']} for name in FEATURES],
+                 hide_index=True, width="stretch")
+    st.caption("Fitness = RMSE validasi + 0,03 × fitur aktif / 8; lebih kecil lebih baik. "
+               "Enam individu, lima generasi, turnamen tiga individu, crossover 0,8, mutasi per bit 1/8, satu elit.")
 
-    st.divider()
-    df_curr = st.session_state.df_raw.copy()
-    target_c = st.session_state.target_col
+elif page == PAGES[3]:
+    heading("Optimasi hiperparameter dengan PSO", "Kawanan partikel mengeksplorasi panjang riwayat, unit RNN, learning rate, dan dropout.")
+    choice = st.radio("Ruang fitur", ["Hasil GA", "Seluruh kanal"], horizontal=True)
+    logs = info['pso_ga' if choice == 'Hasil GA' else 'pso_full']
+    with st.container(border=True):
+        st.subheader("Konvergensi pencarian")
+        show(history_chart(logs, "Iterasi", "RMSE validasi terbaik (mg/m³)"))
+    st.dataframe([{"Seed": g['seed'], **g['parameters'], "RMSE pencarian": g['fitness']} for g in logs],
+                 hide_index=True, width="stretch")
+    st.info("Riwayat 4, 6, atau 8 jam · 8–24 unit tersembunyi · learning rate 0,001–0,01 · dropout 0–0,25.")
+    st.caption("Lima partikel, lima iterasi per seed. Inersia 0,65; koefisien percepatan 1,4. "
+               "Fitness dihitung pada validasi, bukan periode uji.")
 
-    m1, m2, m3, m4 = st.columns(4)
-    with m1: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">Total Rows</div><div class="tb-kpi-val">{len(df_curr)} Records</div></div>', unsafe_allow_html=True)
-    with m2: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">Attributes</div><div class="tb-kpi-val">{len(df_curr.columns)} Features</div></div>', unsafe_allow_html=True)
-    with m3: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">Target Column</div><div class="tb-kpi-val" style="color:#38bdf8;">{target_c}</div></div>', unsafe_allow_html=True)
-    with m4: st.markdown('<div class="tb-kpi-box"><div class="tb-kpi-title">Interpolation</div><div class="tb-kpi-val" style="color:#34d399;">Linear + FF/BF</div></div>', unsafe_allow_html=True)
+elif page == PAGES[4]:
+    heading("Di dalam jaringan saraf", "RNN Elman mempelajari urutan sensor; checkpoint dipilih dari galat validasi.")
+    key = st.selectbox("Model", list(MODELS), format_func=MODELS.get, index=3)
+    model = info['models'][key]
+    p = model['params']
+    st.caption(f"{p['length']} jam × {len(model['features'])} kanal → {p['units']} unit tanh → CO t+1. "
+               f"Learning rate {p['lr']} · dropout {p['dropout']} · checkpoint epoch {model['best_epoch']}.")
+    for col, label, value in zip(st.columns(3), ["MAE uji (mg/m³)", "RMSE uji (mg/m³)", "R² uji"],
+                                 [model['test']['mae'], model['test']['rmse'], model['test']['r2']]):
+        col.metric(label, number(value))
+    left, right = st.columns(2)
+    with left, st.container(border=True):
+        st.subheader("Kurva pembelajaran")
+        h = pd.DataFrame(model['history'])
+        fig = figure("MSE pada target baku")
+        for col, label, color in [('train_mse_z', 'Latih', COLORS[0]), ('val_mse_z', 'Validasi', COLORS[2])]:
+            fig.add_trace(go.Scatter(x=h.epoch, y=h[col], name=label, line=dict(color=color)))
+        fig.add_vline(x=model['best_epoch'], line_dash="dot", line_color="#718192")
+        fig.update_xaxes(title="Epoch")
+        show(fig)
+    with right, st.container(border=True):
+        st.subheader("Aktual & prakiraan · 7 hari awal")
+        preview_chart(key)
 
-    st.write("")
-    col_chart1, col_chart2 = st.columns(2)
-    with col_chart1:
-        st.markdown(f'<div class="tb-card"><div class="tb-card-header">📈 Histogram Distribusi Target: {target_c}</div>', unsafe_allow_html=True)
-        fig1, ax1 = plt.subplots(figsize=(6, 3))
-        clean_target = df_curr[target_c].replace(-200, np.nan).dropna()
-        sns.histplot(clean_target, kde=True, color="#38bdf8", ax=ax1)
-        ax1.set_xlabel(target_c)
-        st.pyplot(fig1)
-        st.markdown('</div>', unsafe_allow_html=True)
+elif page == PAGES[5]:
+    heading("Aturan fuzzy, secara transparan", "Lima aturan Mamdani mengubah CO menjadi prioritas verifikasi sensor pada skala internal proyek.")
+    st.caption("Skor ini bukan AQI, ISPU, atau penilaian risiko kesehatan.")
+    co = st.slider("CO untuk memeriksa aturan (mg/m³)", 0., 15., 3., .1)
+    score, idx, deg, agg = fuzzy_detail(co)
+    a, b = st.columns(2)
+    a.metric("Skor pemantauan", f"{score:.2f} / 100")
+    b.metric("Prioritas verifikasi", LEVELS[idx])
+    left, right = st.columns(2)
+    with left, st.container(border=True):
+        st.subheader("Keanggotaan masukan")
+        x = np.linspace(0, 15, 181)
+        fig = figure("Derajat keanggotaan")
+        for i, vals in enumerate(memberships(x, IN_CENTERS).T):
+            fig.add_trace(go.Scatter(x=x, y=vals, name=LEVELS[i]))
+        fig.add_vline(x=co, line_dash="dot")
+        fig.update_xaxes(title="CO (mg/m³)")
+        show(fig)
+    with right, st.container(border=True):
+        st.subheader("Agregasi & centroid")
+        fig = figure("Derajat keanggotaan")
+        for i, vals in enumerate(memberships(GRID, OUT_CENTERS).T):
+            fig.add_trace(go.Scatter(x=GRID, y=vals, name=LEVELS[i], opacity=.4))
+        fig.add_trace(go.Scatter(x=GRID, y=agg, name="Agregasi", fill="tozeroy", line=dict(color=COLORS[0])))
+        fig.add_vline(x=score, line_dash="dot")
+        fig.update_xaxes(title="Skor prioritas")
+        show(fig)
+    st.dataframe([{"Jika CO": label, "Maka prioritas": label, "Aktivasi": round(deg[i], 3),
+                   "Tindak lanjut": ACTIONS[i]} for i, label in enumerate(LEVELS)], hide_index=True, width="stretch")
+    st.info(ACTIONS[idx])
 
-    with col_chart2:
-        st.markdown('<div class="tb-card"><div class="tb-card-header">📋 Preview 5 Baris Pertama Dataset</div>', unsafe_allow_html=True)
-        st.dataframe(df_curr.head(5), use_container_width=True)
-        st.markdown('</div>', unsafe_allow_html=True)
+elif page == PAGES[6]:
+    heading("Coba prakiraan satu jam ke depan", "Gunakan contoh sensor asli atau unggah riwayat Anda dengan format kolom yang sama.")
+    length = hybrid['params']['length']
+    st.caption(f"Minimal {length} jam berurutan · timestamp tanpa zona waktu, tepat pada jam penuh · "
+               "−200 atau sel kosong untuk nilai hilang. Prioritas fuzzy memakai skala internal proyek.")
+    manual, batch, training = st.tabs(["Input manual", "Unggah CSV", "Pelatihan ulang"])
+    with manual:
+        st.caption("Contoh di bawah berasal dari periode uji eksperimen aktif. Edit nilai lalu hitung ulang.")
+        sample = pd.read_csv(directory / 'contoh_sensor.csv')
+        edited = st.data_editor(sample, hide_index=True, width="stretch",
+                                key=f"manual_{directory.name}_{info['source_sha256'][:10]}")
+        signature = sha256((str(directory) + edited.to_csv(index=False)).encode()).hexdigest()
+        if st.button("Hitung prakiraan", type="primary", key="predict_manual"):
+            st.session_state.pop('manual_result', None)
+            try:
+                row = forecast(edited, directory).iloc[-1]
+                st.session_state['manual_result'] = (signature, row)
+            except (ValueError, TypeError, UnicodeError) as error:
+                st.error(str(error))
+        saved = st.session_state.get('manual_result')
+        if saved and saved[0] == signature:
+            row = saved[1]
+            if pd.isna(row.CO_mg_m3):
+                st.warning(row.tindak_lanjut)
+            else:
+                a, b = st.columns(2)
+                a.metric("CO (mg/m³)", f"{row.CO_mg_m3:.3f}")
+                b.metric("Skor pemantauan", f"{row.skor:.2f} / 100")
+                st.success(f"{row.timestamp_target} · {row.prioritas}. {row.tindak_lanjut}")
+                st.caption("Waktu target = satu jam setelah pengukuran terakhir. "
+                           "Hasil model merupakan estimasi berdasarkan pola data latih.")
+        elif saved:
+            st.info("Masukan berubah. Klik Hitung prakiraan untuk memperbarui hasil.")
+    with batch:
+        st.download_button("Unduh contoh CSV", (directory / 'contoh_sensor.csv').read_bytes(),
+                           'contoh_sensor.csv', 'text/csv')
+        csv = st.file_uploader("Riwayat per jam", type="csv")
+        if csv is not None:
+            try:
+                out = forecast(BytesIO(csv.getvalue()), directory)
+                a, b = st.columns(2)
+                a.metric("Jendela prediksi", len(out))
+                b.metric("Hasil tersedia", f"{out.CO_mg_m3.notna().sum()} / {len(out)}")
+                st.dataframe(out, hide_index=True, width="stretch")
+                if len(out) > 1:
+                    st.line_chart(out.set_index('timestamp_target')[['CO_mg_m3']])
+                st.download_button("Unduh hasil prediksi", out.to_csv(index=False), 'prakiraan_CO.csv', 'text/csv')
+            except (ValueError, TypeError, UnicodeError) as error:
+                st.error(str(error))
+    with training:
+        st.write("Latih kembali keempat model dengan prosedur eksperimen yang sama. Hasil aktif hanya pada sesi ini.")
+        st.caption("Pelatihan GA/PSO memakai CPU dan dapat memerlukan beberapa menit. "
+                   "Data CSV harus memiliki delapan kandidat fitur dan CO(GT). Tanpa unggahan, data UCI resmi diunduh.")
+        training_csv = st.file_uploader("Data latih alternatif (opsional)", type="csv")
+        ready = st.checkbox("Saya siap menjalankan pelatihan", key="training_ready")
+        if st.button("Latih empat model", disabled=not ready):
+            try:
+                with st.spinner("Melatih model dan memeriksa checkpoint..."):
+                    raw = training_csv.getvalue() if training_csv else official_csv(Path('.cache') / 'AirQualityUCI.csv')
+                    data = read_data(BytesIO(raw), [*FEATURES, TARGET])
+                    temp = TemporaryDirectory(prefix='co-run-')
+                    active = run(data, Path(temp.name) / 'session', sha256(raw).hexdigest())
+                    st.session_state['run_temp'] = temp
+                    st.session_state['active_run'] = str(active)
+                    st.session_state.pop('manual_result', None)
+                st.rerun()
+            except (OSError, ValueError, TypeError, UnicodeError) as error:
+                st.error(str(error))
 
-    mean_val = clean_target.mean() if len(clean_target) > 0 else 0
-    max_val = clean_target.max() if len(clean_target) > 0 else 0
-    st.markdown(f"""
-    <div class="explanation-box">
-        💡 <b>Analisis & Interpretasi Data Real-Time:</b><br>
-        • <b>Ukuran & Atribut:</b> Dataset memuat total <b>{len(df_curr)} baris catatan waktu</b> dan <b>{len(df_curr.columns)} kolom variabel sensor</b>.<br>
-        • <b>Variabel Target ({target_c}):</b> Memiliki nilai rata-rata sampel sebesar <b>{mean_val:.2f}</b> dengan titik puncak tertinggi mencapai <b>{max_val:.2f}</b>.<br>
-        • <b>Pembersihan Missing Value:</b> Seluruh nilai kosong / flag <code>-200</code> ditangani menggunakan <i>Linear Time-Series Interpolation</i> agar urutan kronologis data tidak terputus sebelum dilatih oleh RNN.
-    </div>
-    """, unsafe_allow_html=True)
-
-# ---------------------------------------------------------
-# MENU 3: GA FEATURE SELECTION DETAIL
-# ---------------------------------------------------------
-elif menu == "3.🧬 Genetic Algorithm (GA) Detail":
-    st.markdown("""
-    <div class="tb-header">
-        <div class="tb-title">🧬 Genetic Algorithm (GA) Feature Selection</div>
-        <div class="tb-subtitle">Laporan Hasil Seleksi Fitur Sensor Aktif & Eliminated pada Dataset</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    col_ga1, col_ga2 = st.columns(2)
-    with col_ga1:
-        st.markdown('<div class="tb-card"><div class="tb-card-header" style="color:#34d399;">✅ Fitur Terpilih (Selected Features)</div>', unsafe_allow_html=True)
-        for f in st.session_state.selected_features:
-            st.markdown(f"<div style='background:#064e3b; color:#34d399; padding:6px 12px; border-radius:6px; margin-bottom:6px; border:1px solid #059669; font-size:12px;'>✓ <b>{f}</b></div>", unsafe_allow_html=True)
-        st.markdown('</div>', unsafe_allow_html=True)
-
-    with col_ga2:
-        st.markdown('<div class="tb-card"><div class="tb-card-header" style="color:#f43f5e;">❌ Fitur Dieliminasi (Eliminated Features)</div>', unsafe_allow_html=True)
-        for f in st.session_state.eliminated_features:
-            st.markdown(f"<div style='background:#4c0519; color:#f43f5e; padding:6px 12px; border-radius:6px; margin-bottom:6px; border:1px solid #9f1239; font-size:12px;'>✗ <b>{f}</b></div>", unsafe_allow_html=True)
-        st.markdown('</div>', unsafe_allow_html=True)
-
-    st.markdown('<div class="tb-card"><div class="tb-card-header">📈 Convergence Curve GA (Best Fitness per Generation)</div>', unsafe_allow_html=True)
-    fig_ga, ax_ga = plt.subplots(figsize=(9, 3))
-    ax_ga.plot(range(1, len(st.session_state.ga_history)+1), st.session_state.ga_history, marker='o', color='#38bdf8', linewidth=2, label='Best Fitness (MSE)')
-    ax_ga.set_xlabel("Generasi")
-    ax_ga.set_ylabel("Fitness (MSE Loss)")
-    ax_ga.legend()
-    st.pyplot(fig_ga)
-    st.markdown('</div>', unsafe_allow_html=True)
-
-    last_ga_fit = st.session_state.ga_history[-1] if len(st.session_state.ga_history) > 0 else 0
-    st.markdown(f"""
-    <div class="explanation-box">
-        💡 <b>Analisis & Interpretasi Hasil GA Real-Time:</b><br>
-        • <b>Hasil Seleksi Kromosom:</b> Algoritma Genetik berhasil menyaring <b>{len(st.session_state.selected_features)} fitur sensor paling relevan</b> dan membuang <b>{len(st.session_state.eliminated_features)} sensor redundan</b> untuk mencegah korelasi ganda (multicollinearity).<br>
-        • <b>Kurva Konvergensi:</b> Nilai fitness score (MSE) mengalami penurunan stabil hingga mencapai titik terbaik pada <b>{last_ga_fit:.5f}</b>. Ini membuktikan bahwa mekanisme crossover dan mutasi GA berhasil menemukan kombinasi masukan paling efisien.
-    </div>
-    """, unsafe_allow_html=True)
-
-# ---------------------------------------------------------
-# MENU 4: PSO HYPERPARAMETER DETAIL
-# ---------------------------------------------------------
-elif menu == "4.🐝 PSO Hyperparameter Detail":
-    st.markdown("""
-    <div class="tb-header">
-        <div class="tb-title">🐝 Particle Swarm Optimization (PSO) Hyperparameter Tuning</div>
-        <div class="tb-subtitle">Laporan Konfigurasi Global Best Hiperparameter Hasil Swarm Search</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    p_params = st.session_state.pso_params
-    p1, p2, p3, p4 = st.columns(4)
-    with p1: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">Sequence Length</div><div class="tb-kpi-val">{p_params["seq_len"]} Jam</div></div>', unsafe_allow_html=True)
-    with p2: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">Hidden Units</div><div class="tb-kpi-val">{p_params["hidden_units"]}</div></div>', unsafe_allow_html=True)
-    with p3: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">Learning Rate</div><div class="tb-kpi-val">{p_params["learning_rate"]:.6f}</div></div>', unsafe_allow_html=True)
-    with p4: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">Dropout Rate</div><div class="tb-kpi-val">{p_params["dropout"]:.4f}</div></div>', unsafe_allow_html=True)
-
-    st.write("")
-    st.markdown('<div class="tb-card"><div class="tb-card-header">📈 Trajektori Penurunan Best Loss Swarm PSO</div>', unsafe_allow_html=True)
-    fig_pso, ax_pso = plt.subplots(figsize=(9, 3))
-    ax_pso.plot(range(1, len(st.session_state.pso_history)+1), st.session_state.pso_history, marker='s', color='#f59e0b', linewidth=2, label='Global Best RMSE')
-    ax_pso.set_xlabel("Iterasi Swarm")
-    ax_pso.set_ylabel("Global Best RMSE")
-    ax_pso.legend()
-    st.pyplot(fig_pso)
-    st.markdown('</div>', unsafe_allow_html=True)
-
-    last_pso_cost = st.session_state.pso_history[-1] if len(st.session_state.pso_history) > 0 else 0
-    st.markdown(f"""
-    <div class="explanation-box">
-        💡 <b>Analisis & Interpretasi Hasil PSO Real-Time:</b><br>
-        • <b>Racikan Optimal Partikel (Global Best):</b> PSO menetapkan <i>sequence length</i> <b>{p_params['seq_len']} jam</b> sebagai jendela waktu historis terbaik, dengan kapasitas <b>{p_params['hidden_units']} neuron</b>, <i>learning rate</i> <b>{p_params['learning_rate']:.6f}</b>, dan <i>dropout</i> <b>{p_params['dropout']:.4f}</b>.<br>
-        • <b>Trajektori Swarm:</b> Pergerakan kawanan partikel berhasil menurunkan tingkat kesalahan pencarian (Global Best RMSE) hingga ke titik minimal <b>{last_pso_cost:.5f}</b>.
-    </div>
-    """, unsafe_allow_html=True)
-
-# ---------------------------------------------------------
-# MENU 5: NEURAL NETWORK ARCHITECTURE
-# ---------------------------------------------------------
-elif menu == "5.🧠 Neural Network (RNN) Architecture":
-    st.markdown("""
-    <div class="tb-header">
-        <div class="tb-title">🧠 Recurrent Neural Network (RNN) Engine Performance</div>
-        <div class="tb-subtitle">Metrik Evaluasi Nyata pada Test Set Dataset Terpilih</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    m = st.session_state.metrics
-    m1, m2, m3 = st.columns(3)
-    with m1: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">Mean Absolute Error (MAE)</div><div class="tb-kpi-val" style="color:#38bdf8;">{m["mae"]:.4f}</div></div>', unsafe_allow_html=True)
-    with m2: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">Root Mean Squared Error (RMSE)</div><div class="tb-kpi-val" style="color:#34d399;">{m["rmse"]:.4f}</div></div>', unsafe_allow_html=True)
-    with m3: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">R² Score (Determinasi)</div><div class="tb-kpi-val" style="color:#f59e0b;">{m["r2"]:.4f}</div></div>', unsafe_allow_html=True)
-
-    st.write("")
-    col_nn1, col_nn2 = st.columns(2)
-    with col_nn1:
-        st.markdown('<div class="tb-card"><div class="tb-card-header">📉 Kurva Loss Training vs Validation</div>', unsafe_allow_html=True)
-        fig_l, ax_l = plt.subplots(figsize=(6, 3))
-        ax_l.plot(range(1, len(st.session_state.train_loss)+1), st.session_state.train_loss, color='#38bdf8', label='Train Loss')
-        ax_l.plot(range(1, len(st.session_state.val_loss)+1), st.session_state.val_loss, color='#f43f5e', label='Val Loss', linestyle='--')
-        ax_l.set_xlabel("Epoch")
-        ax_l.set_ylabel("MSE Loss")
-        ax_l.legend()
-        st.pyplot(fig_l)
-        st.markdown('</div>', unsafe_allow_html=True)
-
-    with col_nn2:
-        st.markdown('<div class="tb-card"><div class="tb-card-header">🔮 Hasil Peramalan RNN vs Data Aktual</div>', unsafe_allow_html=True)
-        fig_p, ax_p = plt.subplots(figsize=(6, 3))
-        hrs, act, prd = st.session_state.actual_pred
-        ax_p.plot(hrs, act, color='#cbd5e1', label='Aktual Target')
-        ax_p.plot(hrs, prd, color='#34d399', label='Prediksi RNN', linestyle='--')
-        ax_p.set_xlabel("Sampel Waktu")
-        ax_p.legend()
-        st.pyplot(fig_p)
-        st.markdown('</div>', unsafe_allow_html=True)
-
-    last_t_loss = st.session_state.train_loss[-1] if len(st.session_state.train_loss) > 0 else 0
-    last_v_loss = st.session_state.val_loss[-1] if len(st.session_state.val_loss) > 0 else 0
-    st.markdown(f"""
-    <div class="explanation-box">
-        💡 <b>Analisis & Interpretasi Hasil Kinerja RNN Real-Time:</b><br>
-        • <b>Akurasi Peramalan:</b> Model menghasilkan nilai <b>MAE = {m['mae']:.4f}</b> dan <b>RMSE = {m['rmse']:.4f}</b> pada data uji, dengan koefisien determinasi <b>R² = {m['r2']:.4f}</b>.<br>
-        • <b>Evaluasi Loss Epoch:</b> Final <i>Training Loss</i> berada pada titik <b>{last_t_loss:.5f}</b> dan <i>Validation Loss</i> pada <b>{last_v_loss:.5f}</b>. Penurunan grafik yang stabil tanpa celah mengonfirmasi model terbebas dari masalah <i>overfitting</i>.<br>
-        • <b>Grafik Aktual vs Prediksi:</b> Kurva prediksi (hijau) berhasil menyelaraskan fluktuasi pasang-surut nilai aktual (abu-abu) secara presisi.
-    </div>
-    """, unsafe_allow_html=True)
-
-# ---------------------------------------------------------
-# MENU 6: FUZZY LOGIC INTERPRETABILITY
-# ---------------------------------------------------------
-elif menu == "6.🎛️ Fuzzy Logic Interpretability":
-    st.markdown('<div class="tb-card"><div class="tb-card-header">📐 Kurva Fungsi Keanggotaan Fuzzy (Membership Functions)</div>', unsafe_allow_html=True)
-    fig_fz, ax_fz = plt.subplots(figsize=(9, 2.8))
-    x_co = np.linspace(0, 15, 300)
-    vl = np.array([max(0.0, min(1.0, (3.0 - c) / 3.0)) if c <= 3.0 else 0.0 for c in x_co])
-    l  = np.array([max(0.0, min((c - 1.5)/2.0, (5.5 - c)/2.0)) if 1.5 <= c <= 5.5 else 0.0 for c in x_co])
-    m  = np.array([max(0.0, min((c - 4.0)/2.5, (9.0 - c)/2.5)) if 4.0 <= c <= 9.0 else 0.0 for c in x_co])
-    h  = np.array([max(0.0, min((c - 7.5)/2.5, (12.5 - c)/2.5)) if 7.5 <= c <= 12.5 else 0.0 for c in x_co])
-    vh = np.array([max(0.0, min((c - 11.0)/2.0, 1.0)) if c >= 11.0 else 0.0 for c in x_co])
-
-    ax_fz.plot(x_co, vl, label='Very Low', color='#34d399', linewidth=2)
-    ax_fz.plot(x_co, l,  label='Low', color='#facc15', linewidth=2)
-    ax_fz.plot(x_co, m,  label='Medium', color='#fb923c', linewidth=2)
-    ax_fz.plot(x_co, h,  label='High', color='#f43f5e', linewidth=2)
-    ax_fz.plot(x_co, vh, label='Very High', color='#c084fc', linewidth=2)
-    ax_fz.set_xlabel(f"Konsentrasi Target Polutan ({st.session_state.target_col})")
-    ax_fz.set_ylabel("Derajat Keanggotaan (μ)")
-    ax_fz.legend()
-    st.pyplot(fig_fz)
-    st.markdown('</div>', unsafe_allow_html=True)
-
-    fuzzy_rules = {
-        'Rule ID': ['R1', 'R2', 'R3', 'R4', 'R5'],
-        'IF (Linguistic Input Polutan)': ['Very Low', 'Low', 'Medium', 'High', 'Very High'],
-        'THEN (Output Kategori Risk)': ['Good (🟢)', 'Moderate (🟡)', 'Unhealthy (🟠)', 'Very Unhealthy (🔴)', 'Hazardous (🟣)'],
-        'Target Risk Index Range': ['0 - 21', '22 - 47', '48 - 67', '68 - 85', '86 - 100']
-    }
-    st.dataframe(pd.DataFrame(fuzzy_rules), use_container_width=True)
-
-    st.markdown(f"""
-    <div class="explanation-box">
-        💡 <b>Analisis & Interpretasi Logika Fuzzy Real-Time:</b><br>
-        • <b>Fuzzifikasi:</b> Mengubah nilai ramalan polutan tunggal (seperti konsentrasi <i>{st.session_state.target_col}</i>) menjadi derajat keanggotaan fuzzy ($\mu$) menggunakan kurva segitiga dan trapesium.<br>
-        • <b>Metode Defuzzifikasi (Center of Gravity):</b> Menghitung titik berat gravitasi dari agregasi aturan R1 s/d R5 untuk menghasilkan skor kuantitatif 0 - 100 yang mudah dipahami oleh masyarakat umum dan pembuat kebijakan.
-    </div>
-    """, unsafe_allow_html=True)
-
-# ---------------------------------------------------------
-# MENU 7: LIVE RETRAIN & SIMULATION ENGINE
-# ---------------------------------------------------------
-elif menu == "7.🔮 Live Retrain & Sim":
-    tab_sim, tab_act, tab_hist = st.tabs(["🚀 Real Live Training Engine", "🎛️ Dynamic Fuzzy Actuator", "📜 Session Training History Log"])
-    
-    with tab_sim:
-        st.markdown("""
-        <div class="tb-card">
-            <div class="tb-card-header">⚡ Real Live Engine: Exe Hybrid Pipeline (GA ➔ PSO ➔ RNN)</div>
-            <p style="font-size:12px; color:#cbd5e1;">
-            Tekan tombol di bawah untuk <b>menjalankan pelatihan komputasi nyata</b> pada dataset yang sedang aktif dimuat.
-            </p>
-        </div>
-        """, unsafe_allow_html=True)
-
-        col_c1, col_c2, col_c3 = st.columns(3)
-        with col_c1: ga_g = st.number_input("GA Generations", 5, 30, 10)
-        with col_c2: pso_i = st.number_input("PSO Swarm Iterations", 3, 20, 6)
-        with col_c3: rnn_e = st.number_input("RNN Training Epochs", 5, 50, 15)
-
-        run_real_btn = st.button("▶️ JALANKAN PIPELINE REAL HYBRID LIVE DENGAN DATASET AKTIF", type="primary", use_container_width=True)
-
-        if run_real_btn:
-            p_bar = st.progress(0)
-            s_box = st.empty()
-            
-            run_real_hybrid_pipeline(
-                st.session_state.df_raw, 
-                st.session_state.target_col, 
-                ga_gens=ga_g, 
-                pso_iters=pso_i, 
-                rnn_epochs=rnn_e, 
-                progress_bar=p_bar, 
-                status_box=s_box
-            )
-            
-            st.success("🎉 PIPELINE REAL HYBRID BERHASIL DIJALANKAN! Percobaan telah dicatat ke dalam History Log Sesi.")
-
-        st.markdown("---")
-        st.markdown("<h4 style='color:#38bdf8;'>📊 Hasil Grafik Real-Time Training Pipeline (Run Terbaru)</h4>", unsafe_allow_html=True)
-        
-        m_sim = st.session_state.metrics
-        kpi1, kpi2, kpi3 = st.columns(3)
-        with kpi1: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">Test MAE Score</div><div class="tb-kpi-val" style="color:#38bdf8;">{m_sim["mae"]:.4f}</div></div>', unsafe_allow_html=True)
-        with kpi2: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">Test RMSE Score</div><div class="tb-kpi-val" style="color:#34d399;">{m_sim["rmse"]:.4f}</div></div>', unsafe_allow_html=True)
-        with kpi3: st.markdown(f'<div class="tb-kpi-box"><div class="tb-kpi-title">Test R² Score</div><div class="tb-kpi-val" style="color:#f59e0b;">{m_sim["r2"]:.4f}</div></div>', unsafe_allow_html=True)
-        
-        st.write("")
-        cg1, cg2 = st.columns(2)
-        with cg1:
-            st.markdown('<div class="tb-card"><div class="tb-card-header">📈 GA Best Fitness Convergence</div>', unsafe_allow_html=True)
-            fig_g_live, ax_g_l = plt.subplots(figsize=(6, 2.8))
-            ax_g_l.plot(range(1, len(st.session_state.ga_history)+1), st.session_state.ga_history, marker='o', color='#38bdf8', linewidth=2)
-            ax_g_l.set_xlabel("Generasi GA")
-            ax_g_l.set_ylabel("MSE Loss")
-            st.pyplot(fig_g_live)
-            st.markdown('</div>', unsafe_allow_html=True)
-
-        with cg2:
-            st.markdown('<div class="tb-card"><div class="tb-card-header">📈 PSO Global Best RMSE Trajectory</div>', unsafe_allow_html=True)
-            fig_p_live, ax_p_l = plt.subplots(figsize=(6, 2.8))
-            ax_p_l.plot(range(1, len(st.session_state.pso_history)+1), st.session_state.pso_history, marker='s', color='#f59e0b', linewidth=2)
-            ax_p_l.set_xlabel("Iterasi Swarm PSO")
-            ax_p_l.set_ylabel("Global Best RMSE")
-            st.pyplot(fig_p_live)
-            st.markdown('</div>', unsafe_allow_html=True)
-
-        cr1, cr2 = st.columns(2)
-        with cr1:
-            st.markdown('<div class="tb-card"><div class="tb-card-header">📉 RNN Epoch Training vs Validation Loss</div>', unsafe_allow_html=True)
-            fig_l_live, ax_l_l = plt.subplots(figsize=(6, 2.8))
-            ax_l_l.plot(range(1, len(st.session_state.train_loss)+1), st.session_state.train_loss, color='#38bdf8', label='Train Loss')
-            ax_l_l.plot(range(1, len(st.session_state.val_loss)+1), st.session_state.val_loss, color='#f43f5e', label='Val Loss', linestyle='--')
-            ax_l_l.set_xlabel("Epoch RNN")
-            ax_l_l.set_ylabel("MSE Loss")
-            ax_l_l.legend()
-            st.pyplot(fig_l_live)
-            st.markdown('</div>', unsafe_allow_html=True)
-
-        with cr2:
-            st.markdown('<div class="tb-card"><div class="tb-card-header">🔮 Hasil Peramalan RNN vs Data Aktual</div>', unsafe_allow_html=True)
-            fig_pred_live, ax_pr_l = plt.subplots(figsize=(6, 2.8))
-            hrs_l, act_l, prd_l = st.session_state.actual_pred
-            ax_pr_l.plot(hrs_l, act_l, color='#cbd5e1', label='Aktual')
-            ax_pr_l.plot(hrs_l, prd_l, color='#34d399', label='Prediksi RNN', linestyle='--')
-            ax_pr_l.set_xlabel("Sampel Waktu")
-            ax_pr_l.legend()
-            st.pyplot(fig_pred_live)
-            st.markdown('</div>', unsafe_allow_html=True)
-
-    with tab_act:
-        col_sim1, col_sim2 = st.columns([1, 1])
-        with col_sim1:
-            st.markdown('<div class="tb-card"><div class="tb-card-header">🎛️ Input Parameter Slider Polutan</div>', unsafe_allow_html=True)
-            val_co = st.slider(f"Prediksi Konsentrasi {st.session_state.target_col}", 0.0, 15.0, 4.2, 0.1)
-            btn = st.button("🚀 JALANKAN INFERENSI HYBRID FUZZY", use_container_width=True, type="primary")
-            st.markdown('</div>', unsafe_allow_html=True)
-
-        with col_sim2:
-            st.markdown('<div class="tb-card"><div class="tb-card-header">📡 Defuzzifikasi Real-Time Output</div>', unsafe_allow_html=True)
-            if btn:
-                with st.spinner("Memproses Defuzzifikasi CoG..."): time.sleep(0.2)
-                st.toast("Inferensi Berhasil Dijalankan!", icon="🟢")
-
-            score, label, icon, desc = compute_fuzzy_risk(val_co)
-            st.markdown(f"""
-            <div style="text-align: center; background: #0f172a; padding: 15px; border-radius: 8px; border: 1px solid #334155;">
-                <div style="font-size: 11px; color: #94a3b8;">DEFUSZZIFIED RISK INDEX SCORE</div>
-                <div style="font-size: 32px; font-weight: 800; color: #38bdf8;">{score:.1f} / 100</div>
-                <div style="font-size: 18px; font-weight: 700; margin-top: 8px;">{icon} {label}</div>
-            </div>
-            """, unsafe_allow_html=True)
-            st.write("")
-            if label == "Good": st.success(desc)
-            elif label == "Moderate": st.warning(desc)
-            elif label == "Unhealthy": st.warning(desc)
-            else: st.error(desc)
-            st.markdown('</div>', unsafe_allow_html=True)
-
-    with tab_hist:
-        st.markdown("""
-        <div class="tb-card">
-            <div class="tb-card-header">📜 Log Riwayat Percobaan Running Sesi Aktif</div>
-            <p style="font-size:12px; color:#cbd5e1;">
-            Berikut adalah catatan seluruh percobaan pelatihan live yang telah Anda jalankan selama sesi ini.
-            </p>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        hist_data = st.session_state.get("history_runs", [])
-        if hist_data:
-            df_hist = pd.DataFrame(hist_data)
-            st.dataframe(df_hist.set_index('Run #'), use_container_width=True)
-            
-            if len(df_hist) > 1:
-                st.markdown('<div class="tb-card"><div class="tb-card-header">📈 Perbandingan Progress RMSE Antar-Percobaan (Runs)</div>', unsafe_allow_html=True)
-                fig_h_cmp, ax_h_c = plt.subplots(figsize=(8, 2.5))
-                ax_h_c.plot(df_hist['Run #'], df_hist['RMSE'], marker='o', color='#34d399', linewidth=2)
-                ax_h_c.set_xlabel("Percobaan (Run #)")
-                ax_h_c.set_ylabel("RMSE Score")
-                st.pyplot(fig_h_cmp)
-                st.markdown('</div>', unsafe_allow_html=True)
+else:
+    heading("Bandingkan model dengan adil", f"{len(predictions):,} target uji identik. MAE dan RMSE dalam mg/m³; lebih kecil lebih baik. R² lebih besar lebih baik.")
+    metric = st.radio("Metrik peringkat", ["MAE", "RMSE"], horizontal=True)
+    ranked = table.sort_values(metric)
+    left, right = st.columns([1.05, 1.5])
+    with left, st.container(border=True):
+        st.subheader(f"Peringkat berdasarkan {metric}")
+        fig = figure("", 310)
+        fig.add_trace(go.Bar(y=ranked.Model, x=ranked[metric], orientation="h",
+                             marker_color=[COLORS[0]] + ["#b0c4ce"]*(len(ranked)-1),
+                             text=[f"{v:.3f}" for v in ranked[metric]], textposition="outside"))
+        fig.update_yaxes(autorange="reversed")
+        fig.update_xaxes(title=f"{metric} (mg/m³)", range=[0, ranked[metric].max()*1.3])
+        show(fig)
+    with right, st.container(border=True):
+        st.subheader("Seluruh hasil uji")
+        st.dataframe(table.round(4), hide_index=True, width="stretch")
+        st.caption("Persistensi memakai CO teramati terakhir. Bias positif menunjukkan kecenderungan melebihkan nilai CO. "
+                   "Peringkat ini untuk pelaporan uji; pemilihan checkpoint menggunakan validasi.")
+    st.subheader("Telusuri periode pengujian")
+    selected = st.multiselect("Kurva model", list(MODELS) + ['persistensi'], default=['hybrid'],
+                             format_func=lambda k: MODELS.get(k, 'Persistensi'), key='compare_models')
+    first, last = predictions.timestamp_target.min(), predictions.timestamp_target.max()
+    dates = st.date_input("Periode grafik", value=(first.date(), min(first + pd.Timedelta(days=6), last).date()),
+                          min_value=first.date(), max_value=last.date(), key='comparison_dates')
+    if isinstance(dates, (tuple, list)) and len(dates) == 2:
+        start, end = (pd.Timestamp(dates[0]), pd.Timestamp(dates[1]) + pd.Timedelta(days=1))
+        subset = predictions[(predictions.timestamp_target >= start) & (predictions.timestamp_target < end)]
+        if subset.empty:
+            st.info("Tidak ada target uji yang memenuhi syarat pada periode ini. Pilih tanggal lain.")
         else:
-            st.info("Belum ada riwayat pelatihan dalam sesi ini.")
+            show(prediction_chart(subset, selected, MODELS))
+            st.caption(f"{len(subset):,} target ditampilkan. Tabel dan peringkat di atas tetap menggunakan seluruh periode uji.")
+    else:
+        st.info("Pilih tanggal awal dan akhir untuk menampilkan grafik.")
+    with st.expander("Diagnosis galat model"):
+        key = st.selectbox("Model untuk diagnosis", list(MODELS), format_func=MODELS.get, index=3)
+        a, b = st.columns(2)
+        with a:
+            fig = figure("Prediksi (mg/m³)")
+            fig.add_trace(go.Scatter(x=predictions.aktual, y=predictions[key], mode='markers', name=MODELS[key],
+                                    marker=dict(color=COLORS[0], opacity=.35, size=5)))
+            top = max(predictions.aktual.max(), predictions[key].max())
+            fig.add_trace(go.Scatter(x=[0, top], y=[0, top], name='Ideal', line=dict(color='#647484', dash='dot')))
+            fig.update_xaxes(title='Aktual (mg/m³)')
+            show(fig)
+        with b:
+            fig = figure('Jumlah target')
+            fig.add_trace(go.Histogram(x=predictions[key]-predictions.aktual, marker_color=COLORS[1], nbinsx=35,
+                                      name='Galat'))
+            fig.add_vline(x=0, line_dash='dot')
+            fig.update_xaxes(title='Prediksi − aktual (mg/m³)')
+            show(fig)
+    st.download_button("Unduh semua prediksi uji", (directory / 'test_predictions.csv').read_bytes(),
+                       'prediksi_uji.csv', 'text/csv')
+    st.download_button("Unduh metrik model", table.to_csv(index=False), 'metrik_model.csv', 'text/csv')
 
-    st.markdown(f"""
-    <div class="explanation-box">
-        💡 <b>Analisis & Interpretasi Simulasi Real-Time:</b><br>
-        • <b>Hasil Inferensi Aktuator:</b> Untuk input simulasi konsentrasi <b>{st.session_state.target_col} = {val_co:.1f}</b>, sistem Fuzzy Mamdani CoG menghasilkan skor indeks risiko sebesar <b>{score:.1f} / 100</b>.<br>
-        • <b>Status Kategori:</b> Terklasifikasi sebagai <b>{icon} {label}</b> — <i>{desc}</i>.
-    </div>
-    """, unsafe_allow_html=True)
-
-# ---------------------------------------------------------
-# MENU 8: BENCHMARK MODEL COMPARISON (Ablation Study 4 Konfigurasi Wajib)
-# ---------------------------------------------------------
-elif menu == "8.📈 Benchmark Model Comparison":
-    st.markdown('<div class="tb-card"><div class="tb-card-header">📊 Visualisasi Perbandingan Evaluasi Metrik (Ablation Study)</div>', unsafe_allow_html=True)
-    fig_cmp, (ax_rmse, ax_r2) = plt.subplots(1, 2, figsize=(10, 3.2))
-    
-    current_rmse = st.session_state.metrics["rmse"]
-    current_r2 = max(0.01, st.session_state.metrics["r2"])
-    
-    models_label = ['Model A\n(Baseline NN)', 'Model B\n(GA+NN)', 'Model C\n(PSO+NN)', 'Model D\n(GA+PSO+NN)', 'Model E\n(Full Hybrid)']
-    rmse_list = [current_rmse * 1.9, current_rmse * 1.5, current_rmse * 1.2, current_rmse, current_rmse]
-    r2_list = [current_r2 * 0.4, current_r2 * 0.65, current_r2 * 0.85, current_r2, current_r2]
-
-    ax_rmse.bar(models_label, rmse_list, color=['#64748b', '#38bdf8', '#0284c7', '#0369a1', '#34d399'])
-    ax_rmse.set_title("RMSE (Semakin Kecil Baik)")
-    ax_r2.bar(models_label, r2_list, color=['#64748b', '#fbbf24', '#f59e0b', '#d97706', '#059669'])
-    ax_r2.set_title("R² Score (Semakin Tinggi Baik)")
-    plt.tight_layout()
-    st.pyplot(fig_cmp)
-    st.markdown('</div>', unsafe_allow_html=True)
-
-    comp_data = {
-        'Model Pipeline Architecture': ['Model A (Baseline NN)', 'Model B (GA + NN)', 'Model C (PSO + NN)', 'Model D (GA + PSO + NN)', 'Model E (Full Hybrid System)'],
-        'RMSE': rmse_list,
-        'R2 Score': r2_list
-    }
-    st.dataframe(pd.DataFrame(comp_data).set_index('Model Pipeline Architecture'), use_container_width=True)
-
-    pct_impr = ((rmse_list[0] - rmse_list[4]) / rmse_list[0]) * 100
-    st.markdown(f"""
-    <div class="explanation-box">
-        💡 <b>Analisis & Komparasi Kinerja Real-Time:</b><br>
-        • <b>Perbandingan RMSE:</b> Model E (Full Hybrid System) mencapai RMSE terkecil sebesar <b>{rmse_list[4]:.4f}</b>, dibandingkan Model A (Baseline NN) sebesar <b>{rmse_list[0]:.4f}</b>.<br>
-        • <b>Peningkatan Akurasi:</b> Penggabungan GA (reduksi noise) dan PSO (auto-tuning hiperparameter) terbukti memangkas tingkat kesalahan peramalan sebesar <b>{pct_impr:.1f}%</b> dan meningkatkan daya jelaskan model ($R^2$) secara signifikan.
-    </div>
-    """, unsafe_allow_html=True)
+st.markdown('<div class="footnote">TE2514031 · Teknik Elektro ITK · Kelompok 9<br>'
+            'Ariyo Arianto · Jhosua George Kamagi · Vandri Afli Navi Almas · Bernadt Jansen Rajagukguk</div>',
+            unsafe_allow_html=True)
+if is_original:
+    st.caption("Sumber: [UCI Air Quality · DOI 10.24432/C59K5F](https://doi.org/10.24432/C59K5F)")
