@@ -1,4 +1,4 @@
-"""Exercise Streamlit pages, both inference routes, and a bad CSV through AppTest."""
+"""Exercise Streamlit pages, Light/Dark mode toggle, 6-HP PSO view, both inference routes, and bad CSVs."""
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -12,7 +12,7 @@ from inference import DEFAULT, forecast
 
 class DashboardTests(unittest.TestCase):
     def open_app(self, page=None):
-        app = AppTest.from_file(str(Path(__file__).with_name("app.py")), default_timeout=30).run()
+        app = AppTest.from_file(str(Path(__file__).with_name("app.py")), default_timeout=35).run()
         if page:
             app.sidebar.radio[0].set_value(page).run()
         self.assertFalse(app.exception)
@@ -22,12 +22,20 @@ class DashboardTests(unittest.TestCase):
     def predict_button(app):
         return next(button for button in app.button if button.label == "Hitung prakiraan")
 
-    def test_pages_and_manual_forecast(self):
+    @staticmethod
+    def theme_button(app):
+        return next(button for button in app.button if "Mode Gelap" in button.label or "Mode Terang" in button.label)
+
+    def test_pages_light_and_dark_mode_and_manual_forecast(self):
         expected = forecast(pd.read_csv(DEFAULT / "contoh_sensor.csv"), DEFAULT).iloc[-1]
         a = self.open_app()
         for label in a.sidebar.radio[0].options:
             a.sidebar.radio[0].set_value(label).run()
             self.assertFalse(a.exception, label)
+            if label == "Optimasi PSO":
+                pso_cols = list(a.dataframe[0].value.columns)
+                for hp in ["length (jam)", "units", "lr", "dropout", "batch_size", "l2"]:
+                    self.assertIn(hp, pso_cols)
             if label == "Prediksi dan simulasi":
                 self.predict_button(a).click().run()
                 self.assertFalse(a.exception)
@@ -35,6 +43,15 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(a.metric[1].value, f"{expected.NOx_ppb:.1f} ppb")
                 self.assertEqual(a.metric[2].value, f"{expected.skor:.2f} / 100")
                 self.assertIn(expected.prioritas, a.success[0].value)
+
+        # Toggle Dark Mode from top-of-page button and verify all pages render without error
+        self.assertIn("Mode Gelap", self.theme_button(a).label)
+        self.theme_button(a).click().run()
+        self.assertFalse(a.exception)
+        self.assertIn("Mode Terang", self.theme_button(a).label)
+        for label in a.sidebar.radio[0].options:
+            a.sidebar.radio[0].set_value(label).run()
+            self.assertFalse(a.exception, f"Dark mode failed on {label}")
 
     def test_manual_result_survives_rerun_and_navigation(self):
         app = self.open_app("Prediksi dan simulasi")

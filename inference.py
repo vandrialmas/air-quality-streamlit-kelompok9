@@ -10,6 +10,7 @@ from fuzzy_system import compute_fuzzy_risk
 from recurrent import predict
 
 DEFAULT = Path(__file__).resolve().parent / "artifacts" / "uci-v2"
+MODEL_KEYS = ("baseline", "ga", "pso", "hybrid")
 Z90 = 1.64485  # 90% symmetric prediction interval multiplier
 
 
@@ -58,12 +59,12 @@ def forecast(source, directory=DEFAULT, model_key="hybrid"):
         length = int(model["params"]["length"])
         feats = model["features"]
         full_feats = prep["features"]
-        indices = [full_feats.index(f) for f in feats]
 
-        # Build aligned DataFrame with all preprocessing features (missing optional ones filled with median)
+        # Build aligned DataFrame with all preprocessing features (missing optional ones filled with train median)
         aligned = pd.DataFrame(index=frame.index)
-        for f in full_feats:
-            aligned[f] = frame[f] if f in frame.columns else prep["median"][f]
+        for idx_f, f in enumerate(full_feats):
+            med_val = prep["median"][f] if isinstance(prep["median"], dict) else prep["median"][idx_f]
+            aligned[f] = frame[f] if f in frame.columns else med_val
 
         scaled = standardize(aligned, feats, prep)
         all_windows = make_windows(scaled, length)
@@ -71,7 +72,7 @@ def forecast(source, directory=DEFAULT, model_key="hybrid"):
         offset = max_len - length
         windows = all_windows[offset:offset + n_windows]
 
-        # Check recent recency on sensor features (or selected features)
+        # Check recent recency on selected features present in input
         check_cols = [c for c in feats if c in frame.columns]
         has_recent = frame[check_cols].notna().all(axis=1).to_numpy()
         valid_mask = np.array([
@@ -121,3 +122,28 @@ def forecast(source, directory=DEFAULT, model_key="hybrid"):
                 "tindak_lanjut": action,
             })
     return pd.DataFrame(rows)
+
+
+def forecast_four_models(source, directory=DEFAULT, model_labels=None):
+    """Compare t+1 forecasts across all 4 models when input supports them."""
+    labels = model_labels or {}
+    records = []
+    for mk in MODEL_KEYS:
+        try:
+            row = forecast(source, directory=directory, model_key=mk).iloc[-1]
+            if pd.notna(row.CO_mg_m3) and pd.notna(row.NOx_ppb):
+                records.append({
+                    "key": mk,
+                    "Model": labels.get(mk, mk),
+                    "timestamp_target": row.timestamp_target,
+                    "CO(GT) (mg/m³)": float(row.CO_mg_m3),
+                    "PI 90% CO": f"{row.CO_low:.2f} – {row.CO_high:.2f}",
+                    "NOx(GT) (ppb)": float(row.NOx_ppb),
+                    "PI 90% NOx": f"{row.NOx_low:.0f} – {row.NOx_high:.0f}",
+                    "Skor Fuzzy (/100)": float(row.skor),
+                    "Prioritas": row.prioritas,
+                    "Tindak lanjut": row.tindak_lanjut,
+                })
+        except (ValueError, KeyError, OSError):
+            continue
+    return pd.DataFrame(records)
