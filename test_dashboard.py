@@ -1,13 +1,13 @@
 """Exercise Streamlit pages, both inference routes, and a bad CSV through AppTest."""
 from io import BytesIO
-from unittest.mock import patch
 from pathlib import Path
+from unittest.mock import patch
 import unittest
 
 import pandas as pd
 import streamlit as st
 from streamlit.testing.v1 import AppTest
-from inference import DEFAULT
+from inference import DEFAULT, forecast
 
 
 class DashboardTests(unittest.TestCase):
@@ -23,6 +23,7 @@ class DashboardTests(unittest.TestCase):
         return next(button for button in app.button if button.label == "Hitung prakiraan")
 
     def test_pages_and_manual_forecast(self):
+        expected = forecast(pd.read_csv(DEFAULT / "contoh_sensor.csv"), DEFAULT).iloc[-1]
         a = self.open_app()
         for label in a.sidebar.radio[0].options:
             a.sidebar.radio[0].set_value(label).run()
@@ -30,9 +31,10 @@ class DashboardTests(unittest.TestCase):
             if label == "Prediksi dan simulasi":
                 self.predict_button(a).click().run()
                 self.assertFalse(a.exception)
-                self.assertEqual(a.metric[0].value, "1.492")
-                self.assertEqual(a.metric[1].value, "24.24 / 100")
-                self.assertIn("Terpantau", a.success[0].value)
+                self.assertEqual(a.metric[0].value, f"{expected.CO_mg_m3:.3f} mg/m³")
+                self.assertEqual(a.metric[1].value, f"{expected.NOx_ppb:.1f} ppb")
+                self.assertEqual(a.metric[2].value, f"{expected.skor:.2f} / 100")
+                self.assertIn(expected.prioritas, a.success[0].value)
 
     def test_manual_result_survives_rerun_and_navigation(self):
         app = self.open_app("Prediksi dan simulasi")
@@ -65,7 +67,7 @@ class DashboardTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertTrue(any("Pilih tanggal awal dan akhir" in item.value for item in app.info))
 
-        predictions = pd.read_csv(DEFAULT / "test_predictions.csv", parse_dates=["timestamp_target"])
+        predictions = pd.read_csv(DEFAULT / "test_predictions_co.csv", parse_dates=["timestamp_target"])
         counts = predictions.set_index("timestamp_target").resample("D").size()
         missing_day = counts[counts.eq(0)].index[0].date()
         app.date_input[0].set_value((missing_day, missing_day)).run()
@@ -80,14 +82,16 @@ class DashboardTests(unittest.TestCase):
 
     def test_uploaded_csv_and_missing_column(self):
         sample = (DEFAULT / "contoh_sensor.csv").read_bytes()
+        expected = forecast(pd.read_csv(DEFAULT / "contoh_sensor.csv"), DEFAULT).iloc[0]
         for contents, valid in [(sample, True), (b"timestamp,T\n2005-02-05 02:00:00,14\n", False)]:
             with patch.object(st, "file_uploader", side_effect=lambda label, **kw:
                               BytesIO(contents) if label == "Riwayat per jam" else None):
                 a = self.open_app("Prediksi dan simulasi")
                 if valid:
                     values = a.dataframe[-1].value
-                    self.assertEqual(values.iloc[0].prioritas, "Terpantau")
-                    self.assertAlmostEqual(values.iloc[0].CO_mg_m3, 1.492385, places=5)
+                    self.assertEqual(values.iloc[0].prioritas, expected.prioritas)
+                    self.assertAlmostEqual(values.iloc[0].CO_mg_m3, expected.CO_mg_m3, places=5)
+                    self.assertAlmostEqual(values.iloc[0].NOx_ppb, expected.NOx_ppb, places=4)
                 else:
                     self.assertTrue(any("Kolom wajib" in e.value for e in a.error))
 

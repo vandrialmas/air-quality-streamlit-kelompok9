@@ -1,4 +1,4 @@
-"""Interactive, offline-ready hourly CO forecasting dashboard for Kelompok 9."""
+"""Interactive, offline-ready hourly CO & NOx forecasting dashboard for Kelompok 9."""
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -9,63 +9,98 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from air_data import FEATURES, TARGET, official_csv, read_data
+from air_data import FEATURES, GT_FEATURES, SENSOR_FEATURES, TARGETS, official_csv, read_data
 from dashboard_ui import COLORS, figure, heading, hero, history_chart, number, prediction_chart, show, styles
-from fuzzy_system import ACTIONS, GRID, IN_CENTERS, LEVELS, OUT_CENTERS, fuzzy_detail, memberships
+from fuzzy_system import (ACTIONS, CO_CENTERS, GRID, LEVELS, NOX_CENTERS, OUT_CENTERS,
+                          RULE_MATRIX, fuzzy_detail, memberships)
 from inference import DEFAULT, forecast, load_run
 from train import MODELS, run
 
-st.set_page_config(page_title="CO Forecast · Kelompok 9", page_icon="🌿", layout="wide")
+st.set_page_config(page_title="CO & NOx Forecast · Kelompok 9", page_icon="🌿", layout="wide")
 styles()
 PAGES = ["Ringkasan", "Eksplorasi data", "Seleksi fitur GA", "Optimasi PSO", "Jaringan saraf",
          "Aturan fuzzy", "Prediksi dan simulasi", "Perbandingan model"]
+TARGET_KEYS = list(TARGETS)
+TARGET_LABELS = {"CO(GT)": "CO(GT) · mg/m³", "NOx(GT)": "NOx(GT) · ppb"}
+FEATURE_ROLES = {
+    "PT08.S1(CO)": "Sensor MOS oksida timah (respons CO)",
+    "PT08.S2(NMHC)": "Sensor MOS titania (respons hidrokarbon/NMHC)",
+    "PT08.S3(NOx)": "Sensor MOS oksida tungsten (respons NOx)",
+    "PT08.S4(NO2)": "Sensor MOS oksida tungsten (respons NO2)",
+    "PT08.S5(O3)": "Sensor MOS oksida indium (respons O3)",
+    "T": "Suhu udara (°C)",
+    "RH": "Kelembapan relatif (%)",
+    "AH": "Kelembapan absolut",
+    "CO(GT)": "Ground Truth historis CO (t−L…t−1, tanpa leakage)",
+    "C6H6(GT)": "Ground Truth historis Benzena (t−L…t−1, tanpa leakage)",
+    "NOx(GT)": "Ground Truth historis NOx (t−L…t−1, tanpa leakage)",
+    "NO2(GT)": "Ground Truth historis NO2 (t−L…t−1, tanpa leakage)",
+}
 directory = Path(st.session_state.get("active_run", DEFAULT))
 
 
 @st.cache_data(show_spinner=False)
 def read_bundle(path):
     root = Path(path)
-    return (load_run(root), pd.read_csv(root / "test_predictions.csv", parse_dates=["timestamp_target"]),
-            pd.read_csv(root / "daily.csv", parse_dates=["timestamp"]))
+    return (
+        load_run(root),
+        {
+            "CO(GT)": pd.read_csv(root / "test_predictions_co.csv", parse_dates=["timestamp_target"]),
+            "NOx(GT)": pd.read_csv(root / "test_predictions_nox.csv", parse_dates=["timestamp_target"]),
+        },
+        pd.read_csv(root / "daily.csv", parse_dates=["timestamp"]),
+    )
 
 
-def results_table(result):
-    rows = [{"Model": MODELS[key], "Fitur": len(model["features"]),
-             "MAE": model["test"]["mae"], "RMSE": model["test"]["rmse"], "R²": model["test"]["r2"],
-             "Bias": model["test"]["bias"]} for key, model in result["models"].items()]
-    rows.append({"Model": "Persistensi (CO terakhir)", "Fitur": 1,
-                 **{k: result["persistence"][v] for k, v in
-                    [("MAE", "mae"), ("RMSE", "rmse"), ("R²", "r2"), ("Bias", "bias")]}})
+def results_table(target_result, target_name):
+    rows = [{
+        "Model": MODELS[key],
+        "Fitur": len(model["features"]),
+        "MAE": model["test"]["mae"],
+        "RMSE": model["test"]["rmse"],
+        "R²": model["test"]["r2"],
+        "Bias": model["test"]["bias"],
+    } for key, model in target_result["models"].items()]
+    rows.append({
+        "Model": f"Persistensi ({target_name} t−1)",
+        "Fitur": 1,
+        **{k: target_result["persistence"][v] for k, v in
+           [("MAE", "mae"), ("RMSE", "rmse"), ("R²", "r2"), ("Bias", "bias")]},
+    })
     return pd.DataFrame(rows)
 
 
-def preview_chart(key, hours=168):
-    first = predictions.timestamp_target.min()
-    data = predictions[predictions.timestamp_target < first + pd.Timedelta(hours=hours)]
-    show(prediction_chart(data, [key], MODELS))
+def preview_chart(df, key, target_name, hours=168, chart_key=None):
+    first = df.timestamp_target.min()
+    data = df[df.timestamp_target < first + pd.Timedelta(hours=hours)]
+    unit = TARGETS[target_name]["unit"]
+    show(prediction_chart(data, [key], MODELS, ylabel=f"{target_name} ({unit})"), key=chart_key)
 
 
 try:
-    info, predictions, daily = read_bundle(str(directory))
+    info, predictions_map, daily = read_bundle(str(directory))
 except (OSError, ValueError, KeyError) as error:
     st.error(f"Artefak eksperimen tidak dapat dimuat. {error}")
     st.stop()
 
-hybrid = info["models"]["hybrid"]
 stats = info["data"]
 summary = pd.DataFrame(stats["summary"]).set_index("variabel")
-table = results_table(info)
+co_res = info["targets"]["CO(GT)"]
+nox_res = info["targets"]["NOx(GT)"]
+co_table = results_table(co_res, "CO(GT)")
+nox_table = results_table(nox_res, "NOx(GT)")
 is_original = directory.resolve() == DEFAULT.resolve()
-source_name = "UCI Air Quality" if is_original else "Eksperimen sesi ini"
+source_name = "UCI Air Quality (v2)" if is_original else "Eksperimen sesi ini"
 period = f"{pd.Timestamp(stats['from']):%d %b %Y} – {pd.Timestamp(stats['to']):%d %b %Y}"
 
-st.sidebar.markdown('<div class="brand"><span class="brand-mark">CO</span><div><b>CO Forecast</b>'
+st.sidebar.markdown('<div class="brand"><span class="brand-mark">AQ</span><div><b>CO & NOx Forecast</b>'
                     '<br><small>Kelompok 9 · Teknik Elektro ITK</small></div></div>', unsafe_allow_html=True)
 page = st.sidebar.radio("Navigasi", PAGES, label_visibility="collapsed", key="navigation")
 st.sidebar.divider()
 st.sidebar.caption("SUMBER DATA AKTIF")
 st.sidebar.write(source_name)
-st.sidebar.caption(f"{period}\n\nData historis · Interval 1 jam\n\nHorizon prakiraan +1 jam · mg/m³")
+st.sidebar.caption(f"{period}\n\n12 fitur kandidat (8 sensor + 4 GT historis)\n\n"
+                   "Target: CO(GT) [mg/m³] & NOx(GT) [ppb]\n\nHorizon +1 jam · Fuzzy Mamdani 2-input")
 if not is_original:
     if st.sidebar.button("Kembali ke eksperimen UCI"):
         st.session_state.pop("active_run", None)
@@ -74,83 +109,129 @@ if not is_original:
 st.sidebar.link_button("Repositori proyek ↗", "https://github.com/vandrialmas/air-quality-streamlit-kelompok9")
 
 if page == PAGES[0]:
-    hero("Prakiraan karbon monoksida", "Dari riwayat sensor menjadi prakiraan CO satu jam ke depan. "
-         "Jelajahi data, bandingkan model, lalu coba prediksi dengan data Anda.",
-         [source_name, period, "GA + PSO + RNN"])
-    improvement = (1 - hybrid["test"]["mae"] / info["models"]["baseline"]["test"]["mae"]) * 100
+    hero("Prakiraan kualitas udara CO & NOx",
+         "Dari riwayat sensor dan Ground Truth historis menjadi prakiraan CO(GT) dan NOx(GT) satu jam ke depan, "
+         "lengkap dengan seleksi fitur GA, optimasi 6 hiperparameter PSO, dan keputusan Fuzzy Mamdani 2-input.",
+         [source_name, period, "12 Fitur (Sensor + GT)", "4 Model × 2 Target", "Fuzzy CO + NOx"])
+
+    best_co = co_table.loc[co_table.RMSE.idxmin()]
+    best_nox = nox_table.loc[nox_table.RMSE.idxmin()]
     cols = st.columns(4)
-    cols[0].metric("Jam dataset", f"{stats['rows']:,}", help="Seluruh jam dalam dataset historis.")
-    cols[1].metric("CO tersedia", f"{summary.loc[TARGET, 'observed'] / stats['rows']:.1%}")
-    cols[2].metric("MAE hibrida", f"{hybrid['test']['mae']:.3f}", f"-{improvement:.1f}%", delta_color="inverse",
-                   help="mg/m³ pada periode uji. Persentase membandingkan MAE terhadap RNN dasar; lebih kecil lebih baik.")
-    cols[3].metric("Fitur hibrida", f"{len(hybrid['features'])} / {len(FEATURES)}")
-    left, right = st.columns([2.1, 1])
-    with left, st.container(border=True):
-        st.subheader("Aktual & prakiraan")
-        st.caption("96 jam sejak awal periode uji · arahkan kursor untuk melihat nilai")
-        preview_chart("hybrid", 96)
-    with right, st.container(border=True):
-        st.subheader("Hasil pengujian")
-        st.caption(f"{len(predictions):,} target identik untuk seluruh model")
-        best_mae = table.loc[table.MAE.idxmin()]
-        best_rmse = table.loc[table.RMSE.idxmin()]
-        st.write(f"**MAE terendah**  \n{best_mae.Model} · {best_mae.MAE:.3f} mg/m³")
-        st.write(f"**RMSE terendah**  \n{best_rmse.Model} · {best_rmse.RMSE:.3f} mg/m³")
-        st.caption("MAE mengukur galat rata-rata. RMSE lebih peka terhadap kesalahan besar.")
-        st.button("Coba prakiraan →", on_click=lambda: st.session_state.update(navigation=PAGES[6]),
-                  type="primary", width="stretch")
-    st.subheader("Dari sensor ke keputusan pemantauan")
-    st.markdown('<div class="flow"><div>01 · Riwayat sensor<small>Pengukuran berurutan per jam</small></div>'
-                '<div>02 · GA + PSO<small>Pilih fitur dan hiperparameter</small></div>'
-                '<div>03 · RNN<small>Prakiraan CO pada t + 1</small></div>'
-                '<div>04 · Fuzzy<small>Prioritas verifikasi sensor</small></div></div>', unsafe_allow_html=True)
-    st.caption("Fuzzy menggunakan skala internal proyek 0–100. Data di dashboard merupakan data historis, "
-               "bukan pengukuran langsung kualitas udara saat ini.")
+    cols[0].metric("Jam dataset", f"{stats['rows']:,}", help="Seluruh jam dalam dataset historis UCI.")
+    cols[1].metric("Kandidat fitur", f"{len(FEATURES)}", "8 sensor + 4 GT",
+                   help="Semua fitur dibatasi hingga t−1 agar bebas data leakage.")
+    cols[2].metric("RMSE terbaik CO(GT)", f"{best_co.RMSE:.3f} mg/m³", f"{best_co.Model} · R² {best_co['R²']:.3f}")
+    cols[3].metric("RMSE terbaik NOx(GT)", f"{best_nox.RMSE:.1f} ppb", f"{best_nox.Model} · R² {best_nox['R²']:.3f}")
+
+    tab_co, tab_nox = st.tabs(["Prakiraan CO(GT) · mg/m³", "Prakiraan NOx(GT) · ppb"])
+    with tab_co:
+        left, right = st.columns([2.1, 1])
+        with left, st.container(border=True):
+            st.subheader("Aktual & prakiraan CO(GT)")
+            st.caption("96 jam sejak awal periode uji · model GA + PSO + RNN")
+            preview_chart(predictions_map["CO(GT)"], "hybrid", "CO(GT)", 96, chart_key="home_co")
+        with right, st.container(border=True):
+            st.subheader("Ringkasan uji CO(GT)")
+            st.caption(f"{len(predictions_map['CO(GT)']):,} target identik untuk 4 model + persistensi")
+            best_mae = co_table.loc[co_table.MAE.idxmin()]
+            st.write(f"**MAE terendah**  \n{best_mae.Model} · {best_mae.MAE:.4f} mg/m³")
+            st.write(f"**RMSE terendah**  \n{best_co.Model} · {best_co.RMSE:.4f} mg/m³")
+            st.write(f"**R² tertinggi**  \n{co_table.loc[co_table['R²'].idxmax()].Model} · {co_table['R²'].max():.4f}")
+            st.button("Coba prakiraan →", on_click=lambda: st.session_state.update(navigation=PAGES[6]),
+                      type="primary", width="stretch", key="cta_co")
+    with tab_nox:
+        left, right = st.columns([2.1, 1])
+        with left, st.container(border=True):
+            st.subheader("Aktual & prakiraan NOx(GT)")
+            st.caption("96 jam sejak awal periode uji · model PSO + RNN (RMSE terendah) vs GA + PSO + RNN")
+            first_nox = predictions_map["NOx(GT)"].timestamp_target.min()
+            nox_sub = predictions_map["NOx(GT)"][
+                predictions_map["NOx(GT)"].timestamp_target < first_nox + pd.Timedelta(hours=96)
+            ]
+            show(prediction_chart(nox_sub, ["pso", "hybrid"], MODELS, ylabel="NOx(GT) (ppb)"), key="home_nox")
+        with right, st.container(border=True):
+            st.subheader("Ringkasan uji NOx(GT)")
+            st.caption(f"{len(predictions_map['NOx(GT)']):,} target identik untuk 4 model + persistensi")
+            best_mae_n = nox_table.loc[nox_table.MAE.idxmin()]
+            st.write(f"**MAE terendah**  \n{best_mae_n.Model} · {best_mae_n.MAE:.2f} ppb")
+            st.write(f"**RMSE terendah**  \n{best_nox.Model} · {best_nox.RMSE:.2f} ppb")
+            st.write(f"**R² tertinggi**  \n{nox_table.loc[nox_table['R²'].idxmax()].Model} · {nox_table['R²'].max():.4f}")
+            st.button("Bandingkan 4 model →", on_click=lambda: st.session_state.update(navigation=PAGES[7]),
+                      type="primary", width="stretch", key="cta_nox")
+
+    st.subheader("Alur pemrosesan sistem")
+    st.markdown('<div class="flow"><div>01 · Riwayat 12 kanal<small>8 sensor/cuaca + 4 GT historis (t−L…t−1)</small></div>'
+                '<div>02 · GA + PSO<small>Seleksi fitur & 6 hiperparameter RNN</small></div>'
+                '<div>03 · 4 Model RNN<small>Prakiraan CO(GT) & NOx(GT) pada t + 1</small></div>'
+                '<div>04 · Fuzzy 2-Input<small>25 aturan Mamdani (CO + NOx → 0–100)</small></div></div>',
+                unsafe_allow_html=True)
+    st.caption("Skor fuzzy memakai skala internal proyek 0–100 (bukan ISPU/AQI). Data merupakan dataset historis UCI.")
 
 elif page == PAGES[1]:
-    heading("Kenali data di balik prakiraan", "Statistik nilai teramati sebelum imputasi. Kode −200 dan sel kosong dihitung sebagai data hilang.")
-    var = st.selectbox("Variabel", list(summary.index), index=list(summary.index).index(TARGET))
+    heading("Kenali data di balik prakiraan",
+            "Statistik nilai teramati sebelum imputasi. Kode −200 dan sel kosong dihitung sebagai data hilang.")
+    var = st.selectbox("Variabel", list(summary.index), index=list(summary.index).index("CO(GT)"))
     item = summary.loc[var]
     a, b, c, d = st.columns(4)
     a.metric("Teramati", f"{int(item.observed):,}")
     b.metric("Data hilang", f"{item.missing / stats['rows']:.1%}")
     c.metric("Median", number(item['median'], 2))
-    d.metric("Rentang nilai", f"{number(item['min'],1)} – {number(item['max'],1)}")
+    d.metric("Rentang nilai", f"{number(item['min'], 1)} – {number(item['max'], 1)}")
     left, right = st.columns([1.8, 1])
     with left, st.container(border=True):
         st.subheader("Tren harian")
         st.caption("Rata-rata dari pembacaan tersedia; jam yang hilang tidak diisi pada grafik ini.")
         fig = figure(f"Rata-rata {var}")
         fig.add_trace(go.Scatter(x=daily.timestamp, y=daily[var], mode="lines", name=var,
-                                line=dict(color=COLORS[0], width=2), connectgaps=False))
+                                 line=dict(color=COLORS[0], width=2), connectgaps=False))
         show(fig)
     with right, st.container(border=True):
         st.subheader("Distribusi pengukuran")
         fig = figure("Jumlah observasi")
         if item['hist']:
             edges = np.asarray(item.edges)
-            fig.add_trace(go.Bar(x=(edges[:-1]+edges[1:])/2, y=item['hist'], width=np.diff(edges)*.94,
+            fig.add_trace(go.Bar(x=(edges[:-1] + edges[1:]) / 2, y=item['hist'], width=np.diff(edges) * .94,
                                  marker_color=COLORS[0], name=var))
         fig.update_xaxes(title=var)
         show(fig)
-    quality, split, custom = st.tabs(["Kelengkapan data", "Pembagian waktu", "Eksplorasi CSV"])
+
+    quality, excluded, split, custom = st.tabs([
+        "Kelengkapan data", "Data & fitur tidak digunakan", "Pembagian waktu", "Eksplorasi CSV"
+    ])
     with quality:
         missing = (summary.missing / stats['rows'] * 100).sort_values()
-        fig = figure("", 390)
+        fig = figure("", 420)
         fig.add_trace(go.Bar(x=missing, y=missing.index, orientation="h", marker_color=COLORS[1],
                              text=[f"{v:.1f}%" for v in missing], textposition="outside"))
-        fig.update_xaxes(title="Data hilang (%)", range=[0, 110])
+        fig.update_xaxes(title="Data hilang (%)", range=[0, 112])
         show(fig)
         quality_table = summary[["observed", "missing", "min", "median", "max"]].copy()
         quality_table["hilang (%)"] = summary.missing / stats['rows'] * 100
         st.dataframe(quality_table.round(2), width="stretch")
         st.download_button("Unduh statistik data", quality_table.to_csv(), "kualitas_data.csv", "text/csv")
+    with excluded:
+        st.subheader("Kolom yang dikeluarkan sebelum pemodelan")
+        st.dataframe(pd.DataFrame(stats["excluded_columns"]), hide_index=True, width="stretch")
+        st.subheader("Aturan penyaringan baris & data yang tidak dipakai")
+        for rule in stats["excluded_data_rules"]:
+            st.markdown(f"- {rule}")
+        st.subheader("12 kandidat fitur yang dimasukkan (Sensor + Ground Truth historis)")
+        cand_rows = [{
+            "Fitur": f,
+            "Kelompok": "Ground Truth historis (t−L…t−1)" if f in GT_FEATURES else "Sensor MOS / Cuaca",
+            "Keterangan": FEATURE_ROLES.get(f, ""),
+        } for f in FEATURES]
+        st.dataframe(pd.DataFrame(cand_rows), hide_index=True, width="stretch")
     with split:
-        split_table = pd.DataFrame(stats["splits"]).T.rename(index={"train":"Latih · 70%", "val":"Validasi · 15%", "test":"Uji · 15%"},
-                     columns={"from":"Mulai", "to":"Selesai", "hours":"Jam", "observed_target":"CO teramati", "n":"Target layak"})
+        t_split = st.radio("Target pembagian", TARGET_KEYS, format_func=TARGET_LABELS.get, horizontal=True)
+        split_table = pd.DataFrame(info["targets"][t_split]["splits"]).T.rename(
+            index={"train": "Latih · 70%", "val": "Validasi · 15%", "test": "Uji · 15%"},
+            columns={"from": "Mulai", "to": "Selesai", "hours": "Jam",
+                     "observed_target": f"{t_split} teramati", "n": "Target layak"},
+        )
         st.dataframe(split_table, width="stretch")
         st.caption("Urutan waktu dipertahankan. Median dan standardisasi dipelajari hanya dari data latih. "
-                   "Label CO hilang dikeluarkan; semua fitur berakhir sebelum jam target.")
+                   "Label target hilang dikeluarkan; seluruh fitur (termasuk GT historis) berakhir pada t−1.")
     with custom:
         uploaded = st.file_uploader("CSV UCI atau CSV dengan timestamp ISO", type="csv", key="eda_csv")
         if uploaded is not None:
@@ -164,216 +245,393 @@ elif page == PAGES[1]:
                 st.error(str(error))
 
 elif page == PAGES[2]:
-    heading("Seleksi fitur dengan GA", "Algoritma genetika mencari kombinasi kanal yang informatif dengan biaya fitur lebih rendah.")
-    a, b, c = st.columns(3)
-    a.metric("Kanal kandidat", len(FEATURES))
-    b.metric("Kanal terpilih", len(hybrid['features']))
-    c.metric("Seed pencarian", len(info['ga']))
+    heading("Seleksi fitur dengan GA",
+            "Algoritma genetika menyeleksi subset optimal dari 12 kandidat fitur (8 sensor/cuaca + 4 GT historis).")
+    t_name = st.radio("Target seleksi fitur", TARGET_KEYS, format_func=TARGET_LABELS.get, horizontal=True)
+    tres = info["targets"][t_name]
+    unit = tres["unit"]
+    selected_feats = tres["models"]["hybrid"]["features"]
+    unselected_feats = tres["models"]["hybrid"]["unselected_features"]
+    ga_cfg = info["ga_config"]
+
+    a, b, c, d = st.columns(4)
+    a.metric("Kandidat fitur", len(FEATURES))
+    b.metric("Fitur terpilih", len(selected_feats))
+    c.metric("Fitur tidak dipakai", len(unselected_feats))
+    d.metric("Seed pencarian", len(tres["ga"]))
+
     with st.container(border=True):
-        st.subheader("Perkembangan fitness terbaik")
-        show(history_chart(info['ga'], "Generasi", "Fitness (mg/m³)"))
-    st.dataframe([{"Seed": g['seed'], "Fitness": g['fitness'], "Fitur": ", ".join(g['features']),
-                   "Evaluasi": len(g['candidates']), "Pelatihan baru": g['new_fits']} for g in info['ga']],
-                 hide_index=True, width="stretch")
-    st.subheader("Kanal yang digunakan model hibrida")
-    st.dataframe([{"Kanal": name, "Terpilih": name in hybrid['features']} for name in FEATURES],
-                 hide_index=True, width="stretch")
-    st.caption("Fitness = RMSE validasi + 0,03 × fitur aktif / 8; lebih kecil lebih baik. "
-               "Enam individu, lima generasi, turnamen tiga individu, crossover 0,8, mutasi per bit 1/8, satu elit.")
+        st.subheader(f"Perkembangan fitness terbaik ({t_name})")
+        show(history_chart(tres["ga"], "Generasi", f"Fitness ({unit})"))
+    st.dataframe([{
+        "Seed": g["seed"],
+        "Fitness": round(g["fitness"], 4),
+        "Jumlah fitur": len(g["features"]),
+        "Fitur terpilih": ", ".join(g["features"]),
+        "Evaluasi": len(g["candidates"]),
+        "Pelatihan baru": g["new_fits"],
+    } for g in tres["ga"]], hide_index=True, width="stretch")
+
+    left, right = st.columns(2)
+    with left:
+        st.subheader("Fitur terpilih (dipakai GA + RNN & Hibrida)")
+        st.dataframe([{
+            "Kanal": name,
+            "Kelompok": "GT historis" if name in GT_FEATURES else "Sensor/Cuaca",
+            "Peran": FEATURE_ROLES.get(name, ""),
+        } for name in selected_feats], hide_index=True, width="stretch")
+    with right:
+        st.subheader("Fitur tidak digunakan oleh model GA / Hibrida")
+        st.dataframe([{
+            "Kanal": name,
+            "Kelompok": "GT historis" if name in GT_FEATURES else "Sensor/Cuaca",
+            "Alasan tidak dipilih GA": (
+                "Tidak menurunkan RMSE validasi secara signifikan melebihi penalti kompleksitas "
+                f"({ga_cfg['complexity_penalty']} × k/{len(FEATURES)}) atau redundan dengan kanal terpilih."
+            ),
+        } for name in unselected_feats], hide_index=True, width="stretch")
+
+    st.caption(
+        f"Konfigurasi GA: populasi {ga_cfg['population']}, {ga_cfg['generations']} generasi, "
+        f"turnamen k={ga_cfg['tournament_k']}, crossover {ga_cfg['crossover_rate']}, "
+        f"mutasi per bit {ga_cfg['mutation_rate']}, elitisme {ga_cfg['elitism']}. "
+        f"Catatan: fitur yang tidak dipilih GA tetap dipakai pada model pembanding RNN dasar dan PSO + RNN (12 fitur)."
+    )
 
 elif page == PAGES[3]:
-    heading("Optimasi hiperparameter dengan PSO", "Kawanan partikel mengeksplorasi panjang riwayat, unit RNN, learning rate, dan dropout.")
-    choice = st.radio("Ruang fitur", ["Hasil GA", "Seluruh kanal"], horizontal=True)
-    logs = info['pso_ga' if choice == 'Hasil GA' else 'pso_full']
+    heading("Optimasi hiperparameter dengan PSO",
+            "Kawanan partikel mengeksplorasi 6 hiperparameter RNN: panjang riwayat, unit, learning rate, dropout, batch size, dan L2.")
+    c1, c2 = st.columns(2)
+    t_name = c1.radio("Target", TARGET_KEYS, format_func=TARGET_LABELS.get, horizontal=True, key="pso_target")
+    choice = c2.radio("Ruang fitur", ["Hasil GA", "Seluruh 12 kanal"], horizontal=True, key="pso_space")
+    tres = info["targets"][t_name]
+    unit = tres["unit"]
+    logs = tres["pso_ga" if choice == "Hasil GA" else "pso_full"]
+    pso_cfg = info["pso_config"]
+
     with st.container(border=True):
-        st.subheader("Konvergensi pencarian")
-        show(history_chart(logs, "Iterasi", "RMSE validasi terbaik (mg/m³)"))
-    st.dataframe([{"Seed": g['seed'], **g['parameters'], "RMSE pencarian": g['fitness']} for g in logs],
-                 hide_index=True, width="stretch")
-    st.info("Riwayat 4, 6, atau 8 jam · 8–24 unit tersembunyi · learning rate 0,001–0,01 · dropout 0–0,25.")
-    st.caption("Lima partikel, lima iterasi per seed. Inersia 0,65; koefisien percepatan 1,4. "
-               "Fitness dihitung pada validasi, bukan periode uji.")
+        st.subheader(f"Konvergensi pencarian PSO ({t_name} · {choice})")
+        show(history_chart(logs, "Iterasi", f"RMSE validasi terbaik ({unit})"))
+
+    st.subheader("Hasil hiperparameter terbaik per seed")
+    st.dataframe([{
+        "Seed": g["seed"],
+        "length (jam)": g["parameters"]["length"],
+        "units": g["parameters"]["units"],
+        "lr": g["parameters"]["lr"],
+        "dropout": g["parameters"]["dropout"],
+        "batch_size": g["parameters"]["batch_size"],
+        "l2": g["parameters"]["l2"],
+        f"RMSE val ({unit})": round(g["fitness"], 4),
+    } for g in logs], hide_index=True, width="stretch")
+
+    left, right = st.columns(2)
+    with left, st.container(border=True):
+        st.subheader("Ruang pencarian 6 hiperparameter RNN")
+        space = pso_cfg["search_space"]
+        st.dataframe(pd.DataFrame([
+            {"Hiperparameter": "length (panjang jendela)", "Rentang / Nilai": str(space["length"]), "Skala": "Diskrit (jam)"},
+            {"Hiperparameter": "units (unit tersembunyi)", "Rentang / Nilai": str(space["units"]), "Skala": "Diskrit (tanh)"},
+            {"Hiperparameter": "lr (learning rate Adam)", "Rentang / Nilai": f"{space['lr'][0]} – {space['lr'][1]}", "Skala": "Logaritmik"},
+            {"Hiperparameter": "dropout", "Rentang / Nilai": f"{space['dropout'][0]} – {space['dropout'][1]}", "Skala": "Linear"},
+            {"Hiperparameter": "batch_size", "Rentang / Nilai": str(space["batch_size"]), "Skala": "Diskrit"},
+            {"Hiperparameter": "l2 (regularisasi bobot)", "Rentang / Nilai": f"{space['l2'][0]} – {space['l2'][1]}", "Skala": "Logaritmik"},
+        ]), hide_index=True, width="stretch")
+    with right, st.container(border=True):
+        st.subheader("Parameter internal algoritma PSO")
+        st.dataframe(pd.DataFrame([
+            {"Parameter PSO": "Jumlah partikel", "Nilai": str(pso_cfg["particles"])},
+            {"Parameter PSO": "Jumlah iterasi", "Nilai": str(pso_cfg["iterations"])},
+            {"Parameter PSO": "Bobot inersia (w)", "Nilai": str(pso_cfg["inertia_w"])},
+            {"Parameter PSO": "Koefisien kognitif (c1)", "Nilai": str(pso_cfg["cognitive_c1"])},
+            {"Parameter PSO": "Koefisien sosial (c2)", "Nilai": str(pso_cfg["social_c2"])},
+            {"Parameter PSO": "Batas kecepatan (v_max)", "Nilai": str(pso_cfg["v_max"])},
+            {"Parameter PSO": "Seed acak", "Nilai": str(pso_cfg["seeds"])},
+        ]), hide_index=True, width="stretch")
+    st.caption("Fitness PSO dievaluasi murni pada data validasi (bukan data uji) untuk mencegah kebocoran evaluasi.")
 
 elif page == PAGES[4]:
-    heading("Di dalam jaringan saraf", "RNN Elman mempelajari urutan sensor; checkpoint dipilih dari galat validasi.")
-    key = st.selectbox("Model", list(MODELS), format_func=MODELS.get, index=3)
-    model = info['models'][key]
-    p = model['params']
-    st.caption(f"{p['length']} jam × {len(model['features'])} kanal → {p['units']} unit tanh → CO t+1. "
-               f"Learning rate {p['lr']} · dropout {p['dropout']} · checkpoint epoch {model['best_epoch']}.")
-    for col, label, value in zip(st.columns(3), ["MAE uji (mg/m³)", "RMSE uji (mg/m³)", "R² uji"],
-                                 [model['test']['mae'], model['test']['rmse'], model['test']['r2']]):
+    heading("Di dalam jaringan saraf",
+            "RNN Elman mempelajari urutan sensor dan GT historis; checkpoint dipilih dari galat validasi.")
+    c1, c2 = st.columns(2)
+    t_name = c1.radio("Target", TARGET_KEYS, format_func=TARGET_LABELS.get, horizontal=True, key="nn_target")
+    key = c2.selectbox("Model", list(MODELS), format_func=MODELS.get, index=3)
+    tres = info["targets"][t_name]
+    unit = tres["unit"]
+    model = tres["models"][key]
+    p = model["params"]
+    st.caption(
+        f"{p['length']} jam × {len(model['features'])} kanal → {p['units']} unit tanh → {t_name} t+1. "
+        f"lr={p['lr']} · dropout={p['dropout']} · batch_size={p['batch_size']} · l2={p['l2']} · "
+        f"checkpoint epoch {model['best_epoch']}."
+    )
+    for col, label, value in zip(st.columns(3), [f"MAE uji ({unit})", f"RMSE uji ({unit})", "R² uji"],
+                                 [model["test"]["mae"], model["test"]["rmse"], model["test"]["r2"]]):
         col.metric(label, number(value))
     left, right = st.columns(2)
     with left, st.container(border=True):
         st.subheader("Kurva pembelajaran")
-        h = pd.DataFrame(model['history'])
+        h = pd.DataFrame(model["history"])
         fig = figure("MSE pada target baku")
-        for col, label, color in [('train_mse_z', 'Latih', COLORS[0]), ('val_mse_z', 'Validasi', COLORS[2])]:
+        for col, label, color in [("train_mse_z", "Latih", COLORS[0]), ("val_mse_z", "Validasi", COLORS[2])]:
             fig.add_trace(go.Scatter(x=h.epoch, y=h[col], name=label, line=dict(color=color)))
-        fig.add_vline(x=model['best_epoch'], line_dash="dot", line_color="#718192")
+        fig.add_vline(x=model["best_epoch"], line_dash="dot", line_color="#718192")
         fig.update_xaxes(title="Epoch")
         show(fig)
     with right, st.container(border=True):
-        st.subheader("Aktual & prakiraan · 7 hari awal")
-        preview_chart(key)
+        st.subheader(f"Aktual & prakiraan {t_name} · 7 hari awal")
+        preview_chart(predictions_map[t_name], key, t_name, 168, chart_key=f"nn_{t_name}_{key}")
 
 elif page == PAGES[5]:
-    heading("Aturan fuzzy, secara transparan", "Lima aturan Mamdani mengubah CO menjadi prioritas verifikasi sensor pada skala internal proyek.")
-    st.caption("Skor ini bukan AQI, ISPU, atau penilaian risiko kesehatan.")
-    co = st.slider("CO untuk memeriksa aturan (mg/m³)", 0., 15., 3., .1)
-    score, idx, deg, agg = fuzzy_detail(co)
+    heading("Aturan fuzzy Mamdani (CO + NOx)",
+            "Dua puluh lima aturan Mamdani (5×5) menggabungkan prakiraan CO(GT) dan NOx(GT) menjadi prioritas verifikasi sensor.")
+    st.caption("Skor 0–100 memakai skala internal proyek untuk prioritas verifikasi sensor, bukan AQI/ISPU.")
+    s1, s2 = st.columns(2)
+    co_val = s1.slider("CO(GT) untuk memeriksa aturan (mg/m³)", 0.0, 15.0, 3.0, 0.1)
+    nox_val = s2.slider("NOx(GT) untuk memeriksa aturan (ppb)", 0.0, 1200.0, 200.0, 10.0)
+    score, idx, deg_co, deg_nox, rule_act, _out_strength, agg = fuzzy_detail(co_val, nox_val)
+
     a, b = st.columns(2)
     a.metric("Skor pemantauan", f"{score:.2f} / 100")
     b.metric("Prioritas verifikasi", LEVELS[idx])
-    left, right = st.columns(2)
-    with left, st.container(border=True):
-        st.subheader("Keanggotaan masukan")
-        x = np.linspace(0, 15, 181)
-        fig = figure("Derajat keanggotaan")
-        for i, vals in enumerate(memberships(x, IN_CENTERS).T):
-            fig.add_trace(go.Scatter(x=x, y=vals, name=LEVELS[i]))
-        fig.add_vline(x=co, line_dash="dot")
+
+    c1, c2, c3 = st.columns(3)
+    with c1, st.container(border=True):
+        st.subheader("Keanggotaan CO(GT)")
+        x_co = np.linspace(0, 15, 181)
+        fig = figure("Derajat keanggotaan", 300)
+        for i, vals in enumerate(memberships(x_co, CO_CENTERS).T):
+            fig.add_trace(go.Scatter(x=x_co, y=vals, name=LEVELS[i]))
+        fig.add_vline(x=co_val, line_dash="dot")
         fig.update_xaxes(title="CO (mg/m³)")
-        show(fig)
-    with right, st.container(border=True):
+        show(fig, key="fuzzy_co_mf")
+    with c2, st.container(border=True):
+        st.subheader("Keanggotaan NOx(GT)")
+        x_nox = np.linspace(0, 1200, 241)
+        fig = figure("Derajat keanggotaan", 300)
+        for i, vals in enumerate(memberships(x_nox, NOX_CENTERS).T):
+            fig.add_trace(go.Scatter(x=x_nox, y=vals, name=LEVELS[i]))
+        fig.add_vline(x=nox_val, line_dash="dot")
+        fig.update_xaxes(title="NOx (ppb)")
+        show(fig, key="fuzzy_nox_mf")
+    with c3, st.container(border=True):
         st.subheader("Agregasi & centroid")
-        fig = figure("Derajat keanggotaan")
+        fig = figure("Derajat keanggotaan", 300)
         for i, vals in enumerate(memberships(GRID, OUT_CENTERS).T):
-            fig.add_trace(go.Scatter(x=GRID, y=vals, name=LEVELS[i], opacity=.4))
+            fig.add_trace(go.Scatter(x=GRID, y=vals, name=LEVELS[i], opacity=0.4))
         fig.add_trace(go.Scatter(x=GRID, y=agg, name="Agregasi", fill="tozeroy", line=dict(color=COLORS[0])))
         fig.add_vline(x=score, line_dash="dot")
-        fig.update_xaxes(title="Skor prioritas")
-        show(fig)
-    st.dataframe([{"Jika CO": label, "Maka prioritas": label, "Aktivasi": round(deg[i], 3),
-                   "Tindak lanjut": ACTIONS[i]} for i, label in enumerate(LEVELS)], hide_index=True, width="stretch")
+        fig.update_xaxes(title="Skor prioritas (0–100)")
+        show(fig, key="fuzzy_agg")
+
+    st.subheader("Matriks 25 aturan Mamdani (Baris = CO, Kolom = NOx)")
+    matrix_df = pd.DataFrame(
+        [[LEVELS[RULE_MATRIX[i][j]] for j in range(5)] for i in range(5)],
+        index=[f"CO: {lvl}" for lvl in LEVELS],
+        columns=[f"NOx: {lvl}" for lvl in LEVELS],
+    )
+    st.dataframe(matrix_df, width="stretch")
+
+    active_rows = []
+    for i in range(5):
+        for j in range(5):
+            if rule_act[i, j] > 0:
+                out_i = RULE_MATRIX[i][j]
+                active_rows.append({
+                    "Jika CO": LEVELS[i],
+                    "Dan NOx": LEVELS[j],
+                    "Maka prioritas": LEVELS[out_i],
+                    "Aktivasi (min)": round(float(rule_act[i, j]), 4),
+                    "Tindak lanjut": ACTIONS[out_i],
+                })
+    st.subheader("Aturan yang aktif pada masukan saat ini")
+    st.dataframe(pd.DataFrame(active_rows), hide_index=True, width="stretch")
     st.info(ACTIONS[idx])
 
 elif page == PAGES[6]:
-    heading("Coba prakiraan satu jam ke depan", "Gunakan contoh sensor asli atau unggah riwayat Anda dengan format kolom yang sama.")
-    length = hybrid['params']['length']
-    st.caption(f"Minimal {length} jam berurutan · timestamp tanpa zona waktu, tepat pada jam penuh · "
-               "−200 atau sel kosong untuk nilai hilang. Prioritas fuzzy memakai skala internal proyek.")
+    heading("Coba prakiraan CO & NOx satu jam ke depan",
+            "Gunakan contoh sensor asli atau unggah riwayat Anda. Grafik CO(GT) dan NOx(GT) ditampilkan langsung setelah prakiraan.")
+    req_len = max(co_res["models"]["hybrid"]["params"]["length"], nox_res["models"]["hybrid"]["params"]["length"])
+    st.caption(f"Minimal {req_len} jam berurutan · timestamp tanpa zona waktu, tepat pada jam penuh · "
+               "−200 atau sel kosong untuk nilai hilang. Prioritas fuzzy memakai 2 input (CO + NOx).")
     manual, batch, training = st.tabs(["Input manual", "Unggah CSV", "Pelatihan ulang"])
     with manual:
         st.caption("Contoh di bawah berasal dari periode uji eksperimen aktif. Edit nilai lalu hitung ulang.")
-        sample = pd.read_csv(directory / 'contoh_sensor.csv')
+        sample = pd.read_csv(directory / "contoh_sensor.csv")
         edited = st.data_editor(sample, hide_index=True, width="stretch",
                                 key=f"manual_{directory.name}_{info['source_sha256'][:10]}")
         signature = sha256((str(directory) + edited.to_csv(index=False)).encode()).hexdigest()
         if st.button("Hitung prakiraan", type="primary", key="predict_manual"):
-            st.session_state.pop('manual_result', None)
+            st.session_state.pop("manual_result", None)
             try:
-                row = forecast(edited, directory).iloc[-1]
-                st.session_state['manual_result'] = (signature, row)
+                out_df = forecast(edited, directory)
+                st.session_state["manual_result"] = (signature, out_df.iloc[-1])
             except (ValueError, TypeError, UnicodeError) as error:
                 st.error(str(error))
-        saved = st.session_state.get('manual_result')
+        saved = st.session_state.get("manual_result")
         if saved and saved[0] == signature:
             row = saved[1]
-            if pd.isna(row.CO_mg_m3):
+            if pd.isna(row.CO_mg_m3) or pd.isna(row.NOx_ppb):
                 st.warning(row.tindak_lanjut)
             else:
-                a, b = st.columns(2)
-                a.metric("CO (mg/m³)", f"{row.CO_mg_m3:.3f}")
-                b.metric("Skor pemantauan", f"{row.skor:.2f} / 100")
+                a, b, c = st.columns(3)
+                a.metric("Prakiraan CO(GT)", f"{row.CO_mg_m3:.3f} mg/m³")
+                b.metric("Prakiraan NOx(GT)", f"{row.NOx_ppb:.1f} ppb")
+                c.metric("Skor Fuzzy (CO + NOx)", f"{row.skor:.2f} / 100")
                 st.success(f"{row.timestamp_target} · {row.prioritas}. {row.tindak_lanjut}")
-                st.caption("Waktu target = satu jam setelah pengukuran terakhir. "
-                           "Hasil model merupakan estimasi berdasarkan pola data latih.")
+
+                # Grafik riwayat + titik prakiraan untuk CO dan NOx setelah forecasting
+                hist_df = edited.copy()
+                hist_df["timestamp"] = pd.to_datetime(hist_df["timestamp"])
+                g1, g2 = st.columns(2)
+                with g1, st.container(border=True):
+                    st.subheader("Grafik CO(GT) setelah forecasting")
+                    fig_co = figure("CO(GT) (mg/m³)", 280)
+                    if "CO(GT)" in hist_df.columns:
+                        fig_co.add_trace(go.Scatter(
+                            x=hist_df["timestamp"], y=hist_df["CO(GT)"].replace(-200, np.nan),
+                            mode="lines+markers", name="Riwayat CO(GT)", line=dict(color="#293d50", width=2)
+                        ))
+                    fig_co.add_trace(go.Scatter(
+                        x=[row.timestamp_target], y=[row.CO_mg_m3], mode="markers",
+                        name="Prakiraan CO(t+1)", marker=dict(color=COLORS[0], size=12, symbol="star")
+                    ))
+                    fig_co.update_xaxes(title="Waktu")
+                    show(fig_co, key="manual_co_chart")
+                with g2, st.container(border=True):
+                    st.subheader("Grafik NOx(GT) setelah forecasting")
+                    fig_nox = figure("NOx(GT) (ppb)", 280)
+                    if "NOx(GT)" in hist_df.columns:
+                        fig_nox.add_trace(go.Scatter(
+                            x=hist_df["timestamp"], y=hist_df["NOx(GT)"].replace(-200, np.nan),
+                            mode="lines+markers", name="Riwayat NOx(GT)", line=dict(color="#293d50", width=2)
+                        ))
+                    fig_nox.add_trace(go.Scatter(
+                        x=[row.timestamp_target], y=[row.NOx_ppb], mode="markers",
+                        name="Prakiraan NOx(t+1)", marker=dict(color=COLORS[2], size=12, symbol="star")
+                    ))
+                    fig_nox.update_xaxes(title="Waktu")
+                    show(fig_nox, key="manual_nox_chart")
         elif saved:
             st.info("Masukan berubah. Klik Hitung prakiraan untuk memperbarui hasil.")
+
     with batch:
-        st.download_button("Unduh contoh CSV", (directory / 'contoh_sensor.csv').read_bytes(),
-                           'contoh_sensor.csv', 'text/csv')
+        st.download_button("Unduh contoh CSV", (directory / "contoh_sensor.csv").read_bytes(),
+                           "contoh_sensor.csv", "text/csv")
         csv = st.file_uploader("Riwayat per jam", type="csv")
         if csv is not None:
             try:
                 out = forecast(BytesIO(csv.getvalue()), directory)
-                a, b = st.columns(2)
+                a, b, c = st.columns(3)
                 a.metric("Jendela prediksi", len(out))
-                b.metric("Hasil tersedia", f"{out.CO_mg_m3.notna().sum()} / {len(out)}")
+                b.metric("CO tersedia", f"{out.CO_mg_m3.notna().sum()} / {len(out)}")
+                c.metric("NOx tersedia", f"{out.NOx_ppb.notna().sum()} / {len(out)}")
                 st.dataframe(out, hide_index=True, width="stretch")
                 if len(out) > 1:
-                    st.line_chart(out.set_index('timestamp_target')[['CO_mg_m3']])
-                st.download_button("Unduh hasil prediksi", out.to_csv(index=False), 'prakiraan_CO.csv', 'text/csv')
+                    g1, g2 = st.columns(2)
+                    with g1:
+                        st.subheader("Grafik prakiraan CO(GT)")
+                        fig_bco = figure("CO(GT) (mg/m³)", 290)
+                        fig_bco.add_trace(go.Scatter(x=out["timestamp_target"], y=out["CO_mg_m3"],
+                                                     mode="lines+markers", name="CO(GT)", line=dict(color=COLORS[0])))
+                        show(fig_bco, key="batch_co_chart")
+                    with g2:
+                        st.subheader("Grafik prakiraan NOx(GT)")
+                        fig_bnox = figure("NOx(GT) (ppb)", 290)
+                        fig_bnox.add_trace(go.Scatter(x=out["timestamp_target"], y=out["NOx_ppb"],
+                                                      mode="lines+markers", name="NOx(GT)", line=dict(color=COLORS[2])))
+                        show(fig_bnox, key="batch_nox_chart")
+                st.download_button("Unduh hasil prediksi CO & NOx", out.to_csv(index=False),
+                                   "prakiraan_CO_NOx.csv", "text/csv")
             except (ValueError, TypeError, UnicodeError) as error:
                 st.error(str(error))
+
     with training:
-        st.write("Latih kembali keempat model dengan prosedur eksperimen yang sama. Hasil aktif hanya pada sesi ini.")
-        st.caption("Pelatihan GA/PSO memakai CPU dan dapat memerlukan beberapa menit. "
-                   "Data CSV harus memiliki delapan kandidat fitur dan CO(GT). Tanpa unggahan, data UCI resmi diunduh.")
+        st.write("Latih kembali keempat model untuk target CO(GT) dan NOx(GT) dengan prosedur yang sama.")
+        st.caption("Data CSV harus memiliki 12 kandidat fitur (8 sensor/cuaca + 4 GT). Tanpa unggahan, data UCI resmi diunduh.")
         training_csv = st.file_uploader("Data latih alternatif (opsional)", type="csv")
         ready = st.checkbox("Saya siap menjalankan pelatihan", key="training_ready")
-        if st.button("Latih empat model", disabled=not ready):
+        if st.button("Latih 4 model × 2 target", disabled=not ready):
             try:
-                with st.spinner("Melatih model dan memeriksa checkpoint..."):
-                    raw = training_csv.getvalue() if training_csv else official_csv(Path('.cache') / 'AirQualityUCI.csv')
-                    data = read_data(BytesIO(raw), [*FEATURES, TARGET])
-                    temp = TemporaryDirectory(prefix='co-run-')
-                    active = run(data, Path(temp.name) / 'session', sha256(raw).hexdigest())
-                    st.session_state['run_temp'] = temp
-                    st.session_state['active_run'] = str(active)
-                    st.session_state.pop('manual_result', None)
+                with st.spinner("Melatih 4 model untuk CO(GT) dan NOx(GT)..."):
+                    raw = training_csv.getvalue() if training_csv else official_csv(Path(".cache") / "AirQualityUCI.csv")
+                    data = read_data(BytesIO(raw), FEATURES)
+                    temp = TemporaryDirectory(prefix="aq-run-")
+                    active = run(data, Path(temp.name) / "session", sha256(raw).hexdigest())
+                    st.session_state["run_temp"] = temp
+                    st.session_state["active_run"] = str(active)
+                    st.session_state.pop("manual_result", None)
                 st.rerun()
             except (OSError, ValueError, TypeError, UnicodeError) as error:
                 st.error(str(error))
 
 else:
-    heading("Bandingkan model dengan adil", f"{len(predictions):,} target uji identik. MAE dan RMSE dalam mg/m³; lebih kecil lebih baik. R² lebih besar lebih baik.")
+    heading("Perbandingan 4 model (CO & NOx)",
+            "Evaluasi adil keempat model (RNN dasar, GA + RNN, PSO + RNN, GA + PSO + RNN) ditambah pembanding Persistensi.")
+    t_name = st.radio("Target evaluasi", TARGET_KEYS, format_func=TARGET_LABELS.get, horizontal=True, key="cmp_target")
+    unit = TARGETS[t_name]["unit"]
+    table = co_table if t_name == "CO(GT)" else nox_table
+    predictions = predictions_map[t_name]
+
     metric = st.radio("Metrik peringkat", ["MAE", "RMSE"], horizontal=True)
     ranked = table.sort_values(metric)
     left, right = st.columns([1.05, 1.5])
     with left, st.container(border=True):
-        st.subheader(f"Peringkat berdasarkan {metric}")
+        st.subheader(f"Peringkat {t_name} berdasarkan {metric}")
         fig = figure("", 310)
+        fmt = "{:.3f}" if t_name == "CO(GT)" else "{:.2f}"
         fig.add_trace(go.Bar(y=ranked.Model, x=ranked[metric], orientation="h",
-                             marker_color=[COLORS[0]] + ["#b0c4ce"]*(len(ranked)-1),
-                             text=[f"{v:.3f}" for v in ranked[metric]], textposition="outside"))
+                             marker_color=[COLORS[0]] + ["#b0c4ce"] * (len(ranked) - 1),
+                             text=[fmt.format(v) for v in ranked[metric]], textposition="outside"))
         fig.update_yaxes(autorange="reversed")
-        fig.update_xaxes(title=f"{metric} (mg/m³)", range=[0, ranked[metric].max()*1.3])
-        show(fig)
+        fig.update_xaxes(title=f"{metric} ({unit})", range=[0, ranked[metric].max() * 1.32])
+        show(fig, key=f"rank_{t_name}_{metric}")
     with right, st.container(border=True):
-        st.subheader("Seluruh hasil uji")
+        st.subheader(f"Hasil uji 4 model + persistensi ({t_name})")
         st.dataframe(table.round(4), hide_index=True, width="stretch")
-        st.caption("Persistensi memakai CO teramati terakhir. Bias positif menunjukkan kecenderungan melebihkan nilai CO. "
-                   "Peringkat ini untuk pelaporan uji; pemilihan checkpoint menggunakan validasi.")
-    st.subheader("Telusuri periode pengujian")
-    selected = st.multiselect("Kurva model", list(MODELS) + ['persistensi'], default=['hybrid'],
-                             format_func=lambda k: MODELS.get(k, 'Persistensi'), key='compare_models')
+        st.caption(f"{len(predictions):,} target uji identik. Pemilihan checkpoint dilakukan pada data validasi.")
+
+    st.subheader(f"Grafik perbandingan 4 model pada periode uji ({t_name})")
+    selected = st.multiselect("Kurva model", list(MODELS) + ["persistensi"], default=list(MODELS),
+                              format_func=lambda k: MODELS.get(k, "Persistensi"), key="compare_models")
     first, last = predictions.timestamp_target.min(), predictions.timestamp_target.max()
     dates = st.date_input("Periode grafik", value=(first.date(), min(first + pd.Timedelta(days=6), last).date()),
-                          min_value=first.date(), max_value=last.date(), key='comparison_dates')
+                          min_value=first.date(), max_value=last.date(), key="comparison_dates")
     if isinstance(dates, (tuple, list)) and len(dates) == 2:
         start, end = (pd.Timestamp(dates[0]), pd.Timestamp(dates[1]) + pd.Timedelta(days=1))
         subset = predictions[(predictions.timestamp_target >= start) & (predictions.timestamp_target < end)]
         if subset.empty:
             st.info("Tidak ada target uji yang memenuhi syarat pada periode ini. Pilih tanggal lain.")
         else:
-            show(prediction_chart(subset, selected, MODELS))
-            st.caption(f"{len(subset):,} target ditampilkan. Tabel dan peringkat di atas tetap menggunakan seluruh periode uji.")
+            show(prediction_chart(subset, selected, MODELS, ylabel=f"{t_name} ({unit})"), key=f"cmp_line_{t_name}")
+            st.caption(f"{len(subset):,} target ditampilkan. Tabel peringkat tetap menggunakan seluruh periode uji.")
     else:
         st.info("Pilih tanggal awal dan akhir untuk menampilkan grafik.")
+
     with st.expander("Diagnosis galat model"):
         key = st.selectbox("Model untuk diagnosis", list(MODELS), format_func=MODELS.get, index=3)
         a, b = st.columns(2)
         with a:
-            fig = figure("Prediksi (mg/m³)")
-            fig.add_trace(go.Scatter(x=predictions.aktual, y=predictions[key], mode='markers', name=MODELS[key],
-                                    marker=dict(color=COLORS[0], opacity=.35, size=5)))
+            fig = figure(f"Prediksi ({unit})")
+            fig.add_trace(go.Scatter(x=predictions.aktual, y=predictions[key], mode="markers", name=MODELS[key],
+                                     marker=dict(color=COLORS[0], opacity=0.35, size=5)))
             top = max(predictions.aktual.max(), predictions[key].max())
-            fig.add_trace(go.Scatter(x=[0, top], y=[0, top], name='Ideal', line=dict(color='#647484', dash='dot')))
-            fig.update_xaxes(title='Aktual (mg/m³)')
-            show(fig)
+            fig.add_trace(go.Scatter(x=[0, top], y=[0, top], name="Ideal", line=dict(color="#647484", dash="dot")))
+            fig.update_xaxes(title=f"Aktual ({unit})")
+            show(fig, key=f"diag_sc_{t_name}_{key}")
         with b:
-            fig = figure('Jumlah target')
-            fig.add_trace(go.Histogram(x=predictions[key]-predictions.aktual, marker_color=COLORS[1], nbinsx=35,
-                                      name='Galat'))
-            fig.add_vline(x=0, line_dash='dot')
-            fig.update_xaxes(title='Prediksi − aktual (mg/m³)')
-            show(fig)
-    st.download_button("Unduh semua prediksi uji", (directory / 'test_predictions.csv').read_bytes(),
-                       'prediksi_uji.csv', 'text/csv')
-    st.download_button("Unduh metrik model", table.to_csv(index=False), 'metrik_model.csv', 'text/csv')
+            fig = figure("Jumlah target")
+            fig.add_trace(go.Histogram(x=predictions[key] - predictions.aktual, marker_color=COLORS[1],
+                                       nbinsx=35, name="Galat"))
+            fig.add_vline(x=0, line_dash="dot")
+            fig.update_xaxes(title=f"Prediksi − aktual ({unit})")
+            show(fig, key=f"diag_hi_{t_name}_{key}")
+
+    pred_file = "test_predictions_co.csv" if t_name == "CO(GT)" else "test_predictions_nox.csv"
+    st.download_button(f"Unduh prediksi uji {t_name}", (directory / pred_file).read_bytes(),
+                       pred_file, "text/csv")
+    st.download_button(f"Unduh metrik 4 model ({t_name})", table.to_csv(index=False),
+                       f"metrik_{t_name.split('(')[0].lower()}.csv", "text/csv")
 
 st.markdown('<div class="footnote">TE2514031 · Teknik Elektro ITK · Kelompok 9<br>'
             'Ariyo Arianto · Jhosua George Kamagi · Vandri Afli Navi Almas · Bernadt Jansen Rajagukguk</div>',

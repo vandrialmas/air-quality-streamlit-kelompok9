@@ -1,34 +1,29 @@
-# Prakiraan CO satu jam ke depan
+# Prakiraan Kualitas Udara CO(GT) & NOx(GT) — Kelompok 9 (Revisi v2)
 
-Proyek Kecerdasan Buatan TE2514031, Teknik Elektro ITK, kelas B, kelompok 9. Aplikasi memprakirakan konsentrasi karbon monoksida pada jam berikutnya dari riwayat respons sensor dan cuaca. Keluaran fuzzy menunjukkan prioritas verifikasi sensor pada skala internal proyek.
+Aplikasi dan eksperimen proyek mata kuliah **Kecerdasan Buatan (TE2514031)** Teknik Elektro Institut Teknologi Kalimantan (ITK), Kelompok 9 Kelas B:
+- Ariyo Arianto (04231013)
+- Jhosua George Kamagi (04231043)
+- Vandri Afli Navi Almas (04231089)
+- Bernadt Jansen Rajagukguk (04221062)
 
-## Eksperimen
+## Pembaruan Utama (Sesuai 8 Catatan Revisi Dosen)
+1. **Grafik NOx setelah forecasting**: Halaman *Prediksi dan simulasi* menampilkan grafik riwayat + hasil prakiraan untuk **CO(GT)** dan **NOx(GT)** secara bersamaan (mode manual dan unggah CSV).
+2. **Forecasting multi-target `CO(GT)` dan `NOx(GT)`**: Pipeline melatih dan mengevaluasi 4 model terpisah untuk `CO(GT)` (mg/m³) dan `NOx(GT)` (ppb) pada horizon +1 jam.
+3. **6 Hiperparameter PSO**: PSO mengoptimasi `length`, `units`, `lr`, `dropout`, `batch_size`, dan `l2`, lengkap dengan dokumentasi parameter internal PSO (`particles=6`, `iterations=6`, `w=0.65`, `c1=1.40`, `c2=1.40`, `v_max=0.35`).
+4. **Penjelasan fitur yang tidak digunakan**: Halaman *Seleksi fitur GA* menampilkan tabel eksplisit fitur terpilih vs fitur tidak digunakan beserta alasan redundansi/penalti kompleksitas.
+5. **Ground Truth historis dimasukkan**: 12 kandidat fitur terdiri dari 8 sensor/cuaca + 4 Ground Truth historis (`CO(GT)`, `C6H6(GT)`, `NOx(GT)`, `NO2(GT)`) pada jendela `t-L…t-1` (tanpa data leakage).
+6. **Penjelasan data yang tidak dipakai**: Halaman *Eksplorasi data* menjelaskan pengeluaran `NMHC(GT)` (90,2% hilang), `Date`/`Time`, 2 kolom kosong ujung CSV UCI, sentinel `-200`, target hilang, dan jendela `<4` jam.
+7. **Fuzzy Mamdani 2-Input (CO + NOx)**: Upgraded menjadi 2 input (`CO(GT)` + `NOx(GT)`), 25 aturan (matriks 5×5), agregasi `max`, dan defuzzifikasi centroid (skor 0–100).
+8. **Perbandingan lengkap 4 model**: Evaluasi adil `RNN dasar`, `GA + RNN`, `PSO + RNN`, dan `GA + PSO + RNN` (+ `Persistensi`) pada target uji identik untuk kedua polutan.
 
-Sumbernya [Air Quality, UCI, DOI 10.24432/C59K5F](https://doi.org/10.24432/C59K5F). Arsip asli diambil sekali saat pelatihan. Kode memeriksa SHA-256 CSV, membaca pemisah titik koma dan koma desimal, serta mengabaikan baris dan kolom kosong. Eksplorasi harian yang ditampilkan aplikasi dan seluruh prediksi uji disimpan bersama checkpoint.
+## Menjalankan Secara Lokal
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
 
-Tabel memakai 1.302 target uji yang sama. MAE dan RMSE menggunakan mg/m³.
-
-| Konfigurasi | Fitur | MAE | RMSE | R² |
-|---|---:|---:|---:|---:|
-| RNN dasar | 8 | 0,4721 | 0,6404 | 0,7419 |
-| GA + RNN | 4 | 0,4569 | 0,6518 | 0,7326 |
-| PSO + RNN | 8 | 0,4506 | 0,6326 | 0,7482 |
-| GA + PSO + RNN | 4 | 0,4462 | 0,6363 | 0,7452 |
-| Persistensi (CO terakhir) | 1 nilai CO | 0,5060 | 0,7764 | 0,6206 |
-
-Hibrida memperoleh MAE terendah, sedangkan PSO + RNN memperoleh RMSE dan R² terbaik. Hasil ini berlaku untuk periode uji tersimpan; tidak menjamin kinerja yang sama pada lokasi atau sensor lain.
-
-Split kronologis 70/15/15 berdasarkan jam target. Median dan standardisasi dipelajari pada bagian latih. Label CO hilang dikeluarkan. Fitur berakhir satu jam sebelum target. Untuk menyamakan waktu target pada semua konfigurasi, evaluasi mensyaratkan delapan jam riwayat dan sedikitnya satu pembacaan setiap kanal selama empat jam sebelum label. Seed GA/PSO 7, 19, 42. RNN pencarian memakai 1.024 jendela latih, lima epoch dan inisialisasi 271. RNN akhir memakai seluruh 4.957 jendela latih dengan inisialisasi 42. Empat model dibekukan memakai validasi sebelum evaluasi uji.
-
-## Isi proyek
-
-| Berkas | Fungsi |
-|---|---|
-| app.py, dashboard_ui.py | Delapan halaman Streamlit, grafik interaktif dan pelatihan ulang opsional per sesi |
-| air_data.py | Pembacaan CSV UCI, data hilang, pembagian temporal dan standardisasi |
-| optimize.py | GA turnamen, crossover, mutasi, elitisme, dan PSO dengan pbest/gbest |
-| recurrent.py | RNN Elman, Adam, backpropagation through time dan checkpoint validasi |
-| train.py | Empat eksperimen dan pembanding persistensi |
-| inference.py, fuzzy_system.py | Inferensi bersama untuk input manual maupun CSV dan fuzzy Mamdani |
-| artifacts/uci-v1/ | Empat bobot NPZ, preprocessing, riwayat semua kandidat, kurva, statistik dan prediksi |
-| test_pipeline.py, test_dashboard.py | Verifikasi split, checkpoint dan metrik, fuzzy, navigasi, serta masukan manual/CSV |
+## Melatih Ulang & Pengujian
+```bash
+python3 train.py --out artifacts/uci-v2
+python3 -m unittest -v test_pipeline
+```

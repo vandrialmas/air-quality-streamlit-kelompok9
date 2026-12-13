@@ -1,9 +1,9 @@
-"""Hourly UCI observations, chronological partitions and train-only transforms."""
+"""Hourly UCI observations, chronological partitions and train-only transforms for CO(GT) & NOx(GT)."""
 from hashlib import sha256
 import csv
 from io import BytesIO
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
 import numpy as np
@@ -11,25 +11,74 @@ import pandas as pd
 
 UCI_URL = "https://archive.ics.uci.edu/static/public/360/air+quality.zip"
 UCI_CSV_SHA256 = "13277ae5d8581e80b7be09d47c7d3d06fe9b8e957078f2cf6e859f955e62f996"
+USER_AGENT = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+
 TARGET = "CO(GT)"
-FEATURES = ["PT08.S1(CO)", "PT08.S2(NMHC)", "PT08.S3(NOx)", "PT08.S4(NO2)",
-            "PT08.S5(O3)", "T", "RH", "AH"]
+TARGETS = ["CO(GT)", "NOx(GT)"]
+TARGET_KEYS = {"CO(GT)": "co", "NOx(GT)": "nox"}
+TARGET_UNITS = {"CO(GT)": "mg/m³", "NOx(GT)": "ppb"}
+
+SENSOR_FEATURES = [
+    "PT08.S1(CO)", "PT08.S2(NMHC)", "PT08.S3(NOx)", "PT08.S4(NO2)",
+    "PT08.S5(O3)", "T", "RH", "AH",
+]
+GT_FEATURES = ["CO(GT)", "C6H6(GT)", "NOx(GT)", "NO2(GT)"]
+FEATURES = SENSOR_FEATURES + GT_FEATURES
+NON_NEGATIVE_COLS = [c for c in FEATURES if c != "T"] + ["NMHC(GT)"]
+
+EXCLUDED_COLUMNS = [
+    {
+        "kolom": "NMHC(GT)",
+        "kategori": "Ground Truth (dikeluarkan)",
+        "hilang_persen": 90.2,
+        "alasan": "8.443 dari 9.357 jam bernilai hilang (-200); sensor referensi NMHC berhenti merekam setelah awal periode sehingga tidak valid diimputasi.",
+    },
+    {
+        "kolom": "Date, Time",
+        "kategori": "Metadata waktu",
+        "hilang_persen": 0.0,
+        "alasan": "Digabung menjadi indeks kronologis 'timestamp' untuk menjaga urutan jam dan pemisahan latih/validasi/uji, bukan fitur numerik mentah.",
+    },
+    {
+        "kolom": "2 kolom kosong ujung CSV",
+        "kategori": "Artefak format CSV UCI",
+        "hilang_persen": 100.0,
+        "alasan": "Dua pemisah titik koma kosong di akhir tiap baris CSV asli UCI tanpa nama header dan tanpa data.",
+    },
+]
+
+EXCLUDED_DATA_RULES = [
+    {
+        "aturan": "Nilai sentinel -200",
+        "perlakuan": "Diubah menjadi NaN (data hilang). Pada fitur input diisi median partisi latih; pada target tidak pernah diimputasi.",
+    },
+    {
+        "aturan": "Jam dengan target CO(GT) atau NOx(GT) hilang",
+        "perlakuan": "Dikeluarkan dari himpunan sampel evaluabel (1.683 jam untuk CO(GT), 1.639 jam untuk NOx(GT)), namun baris waktu tetap dipertahankan agar jarak antar-jam tidak merapat.",
+    },
+    {
+        "aturan": "Jendela riwayat tanpa observasi pada 4 jam terakhir",
+        "perlakuan": "Ditolak pada pelatihan dan ditandai 'Data kurang' saat inferensi agar prediksi tidak bergantung penuh pada angka imputasi.",
+    },
+]
+
 MIN_STEPS, MAX_STEPS = 4, 8
 
 
 def official_csv(cache):
     path = Path(cache)
     if path.exists():
-        csv = path.read_bytes()
+        raw = path.read_bytes()
     else:
-        with urlopen(UCI_URL, timeout=60) as response, ZipFile(BytesIO(response.read())) as archive:
-            csv = archive.read("AirQualityUCI.csv")
-        if sha256(csv).hexdigest() == UCI_CSV_SHA256:
+        req = Request(UCI_URL, headers={"User-Agent": USER_AGENT})
+        with urlopen(req, timeout=60) as response, ZipFile(BytesIO(response.read())) as archive:
+            raw = archive.read("AirQualityUCI.csv")
+        if sha256(raw).hexdigest() == UCI_CSV_SHA256:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(csv)
-    if sha256(csv).hexdigest() != UCI_CSV_SHA256:
+            path.write_bytes(raw)
+    if sha256(raw).hexdigest() != UCI_CSV_SHA256:
         raise ValueError("Berkas cache berbeda dari CSV UCI untuk eksperimen ini.")
-    return csv
+    return raw
 
 
 def numbers(series):
@@ -39,7 +88,7 @@ def numbers(series):
         raise ValueError(f"Kolom {series.name} berisi angka yang tidak valid.")
     values = values.replace(-200, np.nan)
     name = series.name
-    if name in [c for c in FEATURES if c != "T"] + [TARGET] and (values < 0).any():
+    if name in NON_NEGATIVE_COLS and (values < 0).any():
         raise ValueError(f"Kolom {name} tidak boleh negatif; gunakan -200 atau sel kosong untuk data hilang.")
     if name == "RH" and (values > 100).any():
         raise ValueError("Kelembapan relatif RH harus berada pada rentang 0–100%.")
@@ -54,7 +103,6 @@ def read_data(file, required, require_contiguous=True):
         data = file.copy()
     else:
         try:
-            # Read the header as data so duplicate names cannot be silently renamed by pandas.
             raw = pd.read_csv(file, sep=None, engine="python", header=None,
                               dtype=str, encoding="utf-8-sig")
         except (pd.errors.ParserError, pd.errors.EmptyDataError, csv.Error) as error:
@@ -106,17 +154,23 @@ def read_data(file, required, require_contiguous=True):
     return values
 
 
-def fit_transform(frame, end_train):
+def fit_transform(frame, end_train, target=TARGET):
     training = frame.iloc[:end_train]
     x = training[FEATURES]
     med = x.median()
-    if med.isna().any() or training[TARGET].dropna().empty:
-        raise ValueError("Data latih tidak cukup untuk menghitung parameter.")
+    if med.isna().any() or training[target].dropna().empty:
+        raise ValueError(f"Data latih tidak cukup untuk menghitung parameter {target}.")
     filled = x.fillna(med)
-    y = training[TARGET].dropna()
-    return {"features": FEATURES, "median": med.tolist(), "mean": filled.mean().tolist(),
-            "std": filled.std(ddof=0).replace(0, 1).tolist(), "y_mean": float(y.mean()),
-            "y_std": float(y.std(ddof=0)) or 1.0}
+    y = training[target].dropna()
+    return {
+        "target": target,
+        "features": FEATURES,
+        "median": med.tolist(),
+        "mean": filled.mean().tolist(),
+        "std": filled.std(ddof=0).replace(0, 1).tolist(),
+        "y_mean": float(y.mean()),
+        "y_std": float(y.std(ddof=0)) or 1.0,
+    }
 
 
 def standardize(frame, columns, prep):
@@ -134,21 +188,25 @@ def make_windows(arr, length):
     return np.lib.stride_tricks.sliding_window_view(arr, length, axis=0).swapaxes(1, 2)
 
 
-def prepare(frame):
+def prepare(frame, target=TARGET):
     n = len(frame)
     if n < MAX_STEPS + 6:
         raise ValueError("Data latih terlalu pendek untuk membentuk jendela dan tiga partisi kronologis.")
-    a, b = int(n * .70), int(n * .85)
-    prep = fit_transform(frame, a)
+    a, b = int(n * 0.70), int(n * 0.85)
+    prep = fit_transform(frame, a, target=target)
     x = standardize(frame, FEATURES, prep)
-    target = frame[TARGET].to_numpy()
-    # A target at i only sees inputs through i-1. Every model uses the same target times.
+    y = frame[target].to_numpy(dtype=float)
+    # A target at i only sees inputs through i-1 (causally available before t+1).
     anchors = np.arange(MAX_STEPS, n)
-    present = make_windows(frame[FEATURES].notna().to_numpy(), MIN_STEPS)
+    # Require recent sensor/weather readings in the last MIN_STEPS hours.
+    present = make_windows(frame[SENSOR_FEATURES].notna().to_numpy(), MIN_STEPS)
     usable = present[anchors - MIN_STEPS].any(axis=1).all(axis=1)
-    anchors = anchors[usable & np.isfinite(target[anchors])]
-    splits = {"train": anchors[anchors < a], "val": anchors[(anchors >= a) & (anchors < b)],
-              "test": anchors[anchors >= b]}
+    anchors = anchors[usable & np.isfinite(y[anchors])]
+    splits = {
+        "train": anchors[anchors < a],
+        "val": anchors[(anchors >= a) & (anchors < b)],
+        "test": anchors[anchors >= b],
+    }
     if any(len(part) < 2 for part in splits.values()):
-        raise ValueError("Setiap partisi memerlukan sedikitnya dua target CO dengan riwayat sensor.")
-    return prep, x, target, splits, (a, b)
+        raise ValueError(f"Setiap partisi memerlukan sedikitnya dua target {target} dengan riwayat sensor.")
+    return prep, x, y, splits, (a, b)

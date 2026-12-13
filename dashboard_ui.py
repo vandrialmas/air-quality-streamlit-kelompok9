@@ -28,7 +28,7 @@ def styles():
         padding: 30px 34px; color: #fff; margin: 8px 0 25px; }
     .hero .eyebrow { color: #9ce5d1; font-size: .75rem; font-weight: 700; letter-spacing: .12em; }
     .hero h1 { color: white; font-size: clamp(1.8rem,3.1vw,2.65rem); margin: 10px 0 8px; padding: 0; }
-    .hero p { color: #d1e1e7; max-width: 720px; line-height: 1.65; margin-bottom: 14px; }
+    .hero p { color: #d1e1e7; max-width: 760px; line-height: 1.65; margin-bottom: 14px; }
     .hero .tag { display: inline-block; border: 1px solid #53727a; border-radius: 20px;
         padding: 4px 12px; color: #e3f3f2; font-size: .75rem; margin-right: 6px; margin-top: 4px; }
     .brand { display:flex; align-items:center; gap:12px; padding: 8px 0 16px; }
@@ -73,17 +73,17 @@ def show(fig, key=None):
                     config={"displaylogo": False, "modeBarButtonsToRemove": ["lasso2d", "select2d"]})
 
 
-def prediction_chart(data, models, labels):
-    fig = figure("CO (mg/m³)", 365)
+def prediction_chart(data, models, labels, ylabel="CO (mg/m³)"):
+    fig = figure(ylabel, 365)
     if data.empty:
         return fig
     # Preserve gaps so a line does not imply a missing observation exists.
     data = data.set_index("timestamp_target").sort_index().asfreq("h")
     fig.add_trace(go.Scatter(x=data.index, y=data.aktual, name="Aktual", mode="lines",
-                            line=dict(color="#293d50", width=2), connectgaps=False))
+                             line=dict(color="#293d50", width=2), connectgaps=False))
     for key in models:
         fig.add_trace(go.Scatter(x=data.index, y=data[key], name=labels.get(key, "Persistensi"),
-                                mode="lines", line=dict(color=MODEL_COLORS[key], width=2), connectgaps=False))
+                                 mode="lines", line=dict(color=MODEL_COLORS[key], width=2), connectgaps=False))
     fig.update_xaxes(title="Waktu target", tickformat="%d %b\n%H:%M")
     return fig
 
@@ -92,8 +92,8 @@ def history_chart(logs, xlabel, ylabel):
     fig = figure(ylabel)
     for record in logs:
         h = record["history"]
-        fig.add_trace(go.Scatter(x=list(range(1, len(h)+1)), y=h, mode="lines+markers",
-                                name=f"Seed {record['seed']}"))
+        fig.add_trace(go.Scatter(x=list(range(1, len(h) + 1)), y=h, mode="lines+markers",
+                                 name=f"Seed {record['seed']}"))
     fig.update_xaxes(title=xlabel, dtick=1)
     return fig
 
