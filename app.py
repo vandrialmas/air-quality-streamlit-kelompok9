@@ -9,7 +9,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from air_data import FEATURES, GT_FEATURES, SENSOR_FEATURES, TARGETS, official_csv, read_data
+from air_data import FEATURES, GT_FEATURES, SENSOR_FEATURES, TARGET_UNITS, TARGETS, official_csv, read_data
 from dashboard_ui import COLORS, figure, heading, hero, history_chart, number, prediction_chart, show, styles
 from fuzzy_system import (ACTIONS, CO_CENTERS, GRID, LEVELS, NOX_CENTERS, OUT_CENTERS,
                           RULE_MATRIX, fuzzy_detail, memberships)
@@ -73,7 +73,7 @@ def results_table(target_result, target_name):
 def preview_chart(df, key, target_name, hours=168, chart_key=None):
     first = df.timestamp_target.min()
     data = df[df.timestamp_target < first + pd.Timedelta(hours=hours)]
-    unit = TARGETS[target_name]["unit"]
+    unit = TARGET_UNITS[target_name]
     show(prediction_chart(data, [key], MODELS, ylabel=f"{target_name} ({unit})"), key=chart_key)
 
 
@@ -569,7 +569,7 @@ else:
     heading("Perbandingan 4 model (CO & NOx)",
             "Evaluasi adil keempat model (RNN dasar, GA + RNN, PSO + RNN, GA + PSO + RNN) ditambah pembanding Persistensi.")
     t_name = st.radio("Target evaluasi", TARGET_KEYS, format_func=TARGET_LABELS.get, horizontal=True, key="cmp_target")
-    unit = TARGETS[t_name]["unit"]
+    unit = TARGET_UNITS[t_name]
     table = co_table if t_name == "CO(GT)" else nox_table
     predictions = predictions_map[t_name]
 
