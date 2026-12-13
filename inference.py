@@ -1,81 +1,123 @@
-"""Shared interface for the dashboard, notebook and command-line checks (CO & NOx)."""
+"""Offline one-hour CO(GT) & NOx(GT) inference from saved checkpoints and 2-input Mamdani fuzzy."""
 import json
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
-from air_data import MIN_STEPS, SENSOR_FEATURES, TARGET_KEYS, TARGETS, make_windows, read_data, standardize
+from air_data import FEATURES, MIN_STEPS, SENSOR_FEATURES, TARGET_KEYS, TARGETS, make_windows, read_data, standardize
 from fuzzy_system import compute_fuzzy_risk
 from recurrent import predict
 
 DEFAULT = Path(__file__).resolve().parent / "artifacts" / "uci-v2"
+Z90 = 1.64485  # 90% symmetric prediction interval multiplier
 
 
 def load_run(directory=DEFAULT):
-    directory = Path(directory)
-    return json.loads((directory / "experiment.json").read_text(encoding="utf-8"))
+    return json.loads((Path(directory) / "experiment.json").read_text(encoding="utf-8"))
 
 
-def estimate(x, weights, prep):
-    return np.maximum(0.0, predict(x, weights) * prep["y_std"] + prep["y_mean"])
+def estimate(windows, weights, prep):
+    return np.maximum(0.0, predict(windows, weights) * prep["y_std"] + prep["y_mean"])
 
 
-def required_columns(result):
+def required_columns(result, model_key="hybrid"):
     cols = []
     for target in TARGETS:
-        for c in result["targets"][target]["models"]["hybrid"]["features"]:
+        for c in result["targets"][target]["models"][model_key]["features"]:
             if c not in cols:
                 cols.append(c)
     return cols
 
 
-def max_hybrid_length(result):
-    return max(result["targets"][t]["models"]["hybrid"]["params"]["length"] for t in TARGETS)
+def required_length(result, model_key="hybrid"):
+    return max(result["targets"][t]["models"][model_key]["params"]["length"] for t in TARGETS)
 
 
-def forecast(source, directory=DEFAULT):
+def forecast(source, directory=DEFAULT, model_key="hybrid"):
     directory = Path(directory)
     result = load_run(directory)
-    req_cols = required_columns(result)
-    max_len = max_hybrid_length(result)
-    frame = read_data(source, req_cols)
-    if len(frame) < max_len:
-        raise ValueError(f"Sediakan setidaknya {max_len} jam observasi.")
+    cols = required_columns(result, model_key=model_key)
+    max_len = required_length(result, model_key=model_key)
 
-    dates = frame.index[max_len - 1:] + pd.Timedelta(hours=1)
-    n_out = len(dates)
-    preds = {}
+    frame = read_data(source, cols, require_contiguous=True)
+    if len(frame) < max_len:
+        raise ValueError(f"Diperlukan minimal {max_len} jam berurutan (tersedia {len(frame)}).")
+
+    n_windows = len(frame) - max_len + 1
+    timestamps = frame.index[max_len - 1:] + pd.Timedelta(hours=1)
+    preds_by_target = {}
+    ci_half_by_target = {}
+    valid_by_target = {}
 
     for target in TARGETS:
-        tinfo = result["targets"][target]
-        spec = tinfo["models"]["hybrid"]
-        cols = spec["features"]
-        length = int(spec["params"]["length"])
         tkey = TARGET_KEYS[target]
-        inputs = make_windows(standardize(frame, cols, tinfo["preprocessing"]), length)
-        # Align tail windows to the common output dates (offset if length < max_len)
+        t_res = result["targets"][target]
+        model = t_res["models"][model_key]
+        prep = t_res["preprocessing"]
+        length = int(model["params"]["length"])
+        feats = model["features"]
+        full_feats = prep["features"]
+        indices = [full_feats.index(f) for f in feats]
+
+        # Build aligned DataFrame with all preprocessing features (missing optional ones filled with median)
+        aligned = pd.DataFrame(index=frame.index)
+        for f in full_feats:
+            aligned[f] = frame[f] if f in frame.columns else prep["median"][f]
+
+        scaled = standardize(aligned, feats, prep)
+        all_windows = make_windows(scaled, length)
+        # Align windows to the last n_windows positions (ending at max_len-1 .. len(frame)-1)
         offset = max_len - length
-        inputs = inputs[offset:]
-        # Require per-channel evidence in the last four hours for sensor/weather features present in cols
-        check_cols = [c for c in cols if c in SENSOR_FEATURES] or cols
-        recent = make_windows(frame[check_cols].notna().to_numpy(), MIN_STEPS)[max_len - MIN_STEPS:]
-        valid = recent.any(axis=1).all(axis=1)
-        values = np.full(n_out, np.nan)
-        if valid.any():
-            with np.load(directory / f"{tkey}_hybrid.npz", allow_pickle=False) as weights:
-                values[valid] = estimate(inputs[valid], weights, tinfo["preprocessing"])
-        preds[target] = values
+        windows = all_windows[offset:offset + n_windows]
+
+        # Check recent recency on sensor features (or selected features)
+        check_cols = [c for c in feats if c in frame.columns]
+        has_recent = frame[check_cols].notna().all(axis=1).to_numpy()
+        valid_mask = np.array([
+            has_recent[offset + i + length - MIN_STEPS: offset + i + length].sum() >= MIN_STEPS
+            for i in range(n_windows)
+        ], dtype=bool)
+
+        with np.load(directory / f"{tkey}_{model_key}.npz", allow_pickle=False) as weights:
+            yhat = estimate(windows, weights, prep)
+        preds_by_target[target] = yhat
+        val_rmse = float(model.get("val", {}).get("rmse", model["test"]["rmse"]))
+        ci_half_by_target[target] = Z90 * val_rmse
+        valid_by_target[target] = valid_mask
 
     rows = []
-    for idx, date in enumerate(dates):
-        co = preds["CO(GT)"][idx]
-        nox = preds["NOx(GT)"][idx]
-        if np.isfinite(co) and np.isfinite(nox):
-            score, level, _, action = compute_fuzzy_risk(co, nox)
-            rows.append((date, float(co), float(nox), score, level, action))
+    co_half = ci_half_by_target["CO(GT)"]
+    nox_half = ci_half_by_target["NOx(GT)"]
+    for i in range(n_windows):
+        ok = bool(valid_by_target["CO(GT)"][i] and valid_by_target["NOx(GT)"][i])
+        if not ok:
+            rows.append({
+                "timestamp_target": timestamps[i],
+                "CO_mg_m3": np.nan,
+                "CO_low": np.nan,
+                "CO_high": np.nan,
+                "NOx_ppb": np.nan,
+                "NOx_low": np.nan,
+                "NOx_high": np.nan,
+                "skor": np.nan,
+                "prioritas": "Data kurang",
+                "tindak_lanjut": f"Minimal {MIN_STEPS} jam terakhir harus memiliki pembacaan teramati.",
+            })
         else:
-            rows.append((date, np.nan, np.nan, np.nan, "Data kurang", "Lengkapi riwayat sensor empat jam terakhir."))
-    return pd.DataFrame(
-        rows,
-        columns=["timestamp_target", "CO_mg_m3", "NOx_ppb", "skor", "prioritas", "tindak_lanjut"],
-    )
+            co_val = float(preds_by_target["CO(GT)"][i])
+            nox_val = float(preds_by_target["NOx(GT)"][i])
+            score, level, _icon, action = compute_fuzzy_risk(co_val, nox_val)
+            rows.append({
+                "timestamp_target": timestamps[i],
+                "CO_mg_m3": co_val,
+                "CO_low": max(0.0, co_val - co_half),
+                "CO_high": co_val + co_half,
+                "NOx_ppb": nox_val,
+                "NOx_low": max(0.0, nox_val - nox_half),
+                "NOx_high": nox_val + nox_half,
+                "skor": score,
+                "prioritas": level,
+                "tindak_lanjut": action,
+            })
+    return pd.DataFrame(rows)

@@ -1,4 +1,4 @@
-"""Interactive, offline-ready hourly CO & NOx forecasting dashboard for Kelompok 9."""
+"""Interactive, offline-ready hourly CO & NOx forecasting dashboard for Kelompok 9 (v3 Pro)."""
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -52,6 +52,17 @@ def read_bundle(path):
     )
 
 
+@st.cache_data(show_spinner=False)
+def fuzzy_surface_grid():
+    co_g = np.linspace(0.0, 12.0, 37)
+    nox_g = np.linspace(0.0, 1000.0, 37)
+    z = np.zeros((len(nox_g), len(co_g)))
+    for r, nv in enumerate(nox_g):
+        for c, cv in enumerate(co_g):
+            z[r, c] = fuzzy_detail(float(cv), float(nv))[0]
+    return co_g, nox_g, z
+
+
 def results_table(target_result, target_name):
     rows = [{
         "Model": MODELS[key],
@@ -68,6 +79,12 @@ def results_table(target_result, target_name):
            [("MAE", "mae"), ("RMSE", "rmse"), ("R²", "r2"), ("Bias", "bias")]},
     })
     return pd.DataFrame(rows)
+
+
+def guide_panel(title, points, expanded=False):
+    with st.expander(f"ℹ️ {title}", expanded=expanded):
+        for item in points:
+            st.markdown(f"- {item}")
 
 
 def preview_chart(df, key, target_name, hours=168, chart_key=None):
@@ -90,7 +107,7 @@ nox_res = info["targets"]["NOx(GT)"]
 co_table = results_table(co_res, "CO(GT)")
 nox_table = results_table(nox_res, "NOx(GT)")
 is_original = directory.resolve() == DEFAULT.resolve()
-source_name = "UCI Air Quality (v2)" if is_original else "Eksperimen sesi ini"
+source_name = "UCI Air Quality (v3 Residual RNN)" if is_original else "Eksperimen sesi ini"
 period = f"{pd.Timestamp(stats['from']):%d %b %Y} – {pd.Timestamp(stats['to']):%d %b %Y}"
 
 st.sidebar.markdown('<div class="brand"><span class="brand-mark">AQ</span><div><b>CO & NOx Forecast</b>'
@@ -100,7 +117,8 @@ st.sidebar.divider()
 st.sidebar.caption("SUMBER DATA AKTIF")
 st.sidebar.write(source_name)
 st.sidebar.caption(f"{period}\n\n12 fitur kandidat (8 sensor + 4 GT historis)\n\n"
-                   "Target: CO(GT) [mg/m³] & NOx(GT) [ppb]\n\nHorizon +1 jam · Fuzzy Mamdani 2-input")
+                   "Residual Elman RNN + Cosine LR\n\nTarget: CO(GT) [mg/m³] & NOx(GT) [ppb]\n\n"
+                   "Horizon +1 jam · Fuzzy Mamdani 2-input")
 if not is_original:
     if st.sidebar.button("Kembali ke eksperimen UCI"):
         st.session_state.pop("active_run", None)
@@ -110,9 +128,9 @@ st.sidebar.link_button("Repositori proyek ↗", "https://github.com/vandrialmas/
 
 if page == PAGES[0]:
     hero("Prakiraan kualitas udara CO & NOx",
-         "Dari riwayat sensor dan Ground Truth historis menjadi prakiraan CO(GT) dan NOx(GT) satu jam ke depan, "
-         "lengkap dengan seleksi fitur GA, optimasi 6 hiperparameter PSO, dan keputusan Fuzzy Mamdani 2-input.",
-         [source_name, period, "12 Fitur (Sensor + GT)", "4 Model × 2 Target", "Fuzzy CO + NOx"])
+         "Residual Elman RNN dengan Cosine LR, seleksi fitur GA, optimasi 6 hiperparameter PSO, "
+         "interval kepercayaan 90%, dan sistem keputusan Fuzzy Mamdani 2-input (CO + NOx).",
+         [source_name, period, "12 Fitur (Sensor + GT)", "4 Model × 2 Target", "Fuzzy 2-Input (25 Aturan)"])
 
     best_co = co_table.loc[co_table.RMSE.idxmin()]
     best_nox = nox_table.loc[nox_table.RMSE.idxmin()]
@@ -128,8 +146,12 @@ if page == PAGES[0]:
         left, right = st.columns([2.1, 1])
         with left, st.container(border=True):
             st.subheader("Aktual & prakiraan CO(GT)")
-            st.caption("96 jam sejak awal periode uji · model GA + PSO + RNN")
-            preview_chart(predictions_map["CO(GT)"], "hybrid", "CO(GT)", 96, chart_key="home_co")
+            st.caption("96 jam sejak awal periode uji · GA + RNN & GA + PSO + RNN")
+            first_co = predictions_map["CO(GT)"].timestamp_target.min()
+            co_sub = predictions_map["CO(GT)"][
+                predictions_map["CO(GT)"].timestamp_target < first_co + pd.Timedelta(hours=96)
+            ]
+            show(prediction_chart(co_sub, ["ga", "hybrid"], MODELS, ylabel="CO(GT) (mg/m³)"), key="home_co")
         with right, st.container(border=True):
             st.subheader("Ringkasan uji CO(GT)")
             st.caption(f"{len(predictions_map['CO(GT)']):,} target identik untuk 4 model + persistensi")
@@ -143,12 +165,12 @@ if page == PAGES[0]:
         left, right = st.columns([2.1, 1])
         with left, st.container(border=True):
             st.subheader("Aktual & prakiraan NOx(GT)")
-            st.caption("96 jam sejak awal periode uji · model PSO + RNN (RMSE terendah) vs GA + PSO + RNN")
+            st.caption("96 jam sejak awal periode uji · RNN dasar, GA + RNN, dan GA + PSO + RNN")
             first_nox = predictions_map["NOx(GT)"].timestamp_target.min()
             nox_sub = predictions_map["NOx(GT)"][
                 predictions_map["NOx(GT)"].timestamp_target < first_nox + pd.Timedelta(hours=96)
             ]
-            show(prediction_chart(nox_sub, ["pso", "hybrid"], MODELS, ylabel="NOx(GT) (ppb)"), key="home_nox")
+            show(prediction_chart(nox_sub, ["baseline", "ga", "hybrid"], MODELS, ylabel="NOx(GT) (ppb)"), key="home_nox")
         with right, st.container(border=True):
             st.subheader("Ringkasan uji NOx(GT)")
             st.caption(f"{len(predictions_map['NOx(GT)']):,} target identik untuk 4 model + persistensi")
@@ -162,14 +184,25 @@ if page == PAGES[0]:
     st.subheader("Alur pemrosesan sistem")
     st.markdown('<div class="flow"><div>01 · Riwayat 12 kanal<small>8 sensor/cuaca + 4 GT historis (t−L…t−1)</small></div>'
                 '<div>02 · GA + PSO<small>Seleksi fitur & 6 hiperparameter RNN</small></div>'
-                '<div>03 · 4 Model RNN<small>Prakiraan CO(GT) & NOx(GT) pada t + 1</small></div>'
+                '<div>03 · Residual RNN<small>Prakiraan CO(GT) & NOx(GT) + PI 90%</small></div>'
                 '<div>04 · Fuzzy 2-Input<small>25 aturan Mamdani (CO + NOx → 0–100)</small></div></div>',
                 unsafe_allow_html=True)
-    st.caption("Skor fuzzy memakai skala internal proyek 0–100 (bukan ISPU/AQI). Data merupakan dataset historis UCI.")
+    guide_panel("Penjelasan ringkas cara membaca halaman Ringkasan", [
+        "**Target ganda (+1 jam):** Sistem memprakirakan konsentrasi **CO(GT)** (mg/m³) dan **NOx(GT)** (ppb) satu jam ke depan secara bersamaan.",
+        "**12 kandidat fitur bebas leakage:** Terdiri dari 8 kanal sensor MOS/cuaca ditambah 4 kanal Ground Truth historis (`t−L…t−1`), sehingga data pada jam target `t` tidak pernah bocor ke masukan.",
+        "**Cara membaca kartu metrik:** Nilai **RMSE** lebih kecil berarti galat prediksi lebih rendah; nilai **R²** mendekati 1 berarti pola naik-turun polutan tertangkap lebih baik.",
+        "**Catatan data:** Dataset berasal dari rekaman historis UCI Air Quality (2004–2005), bukan pembacaan sensor *real-time*. Skor Fuzzy 0–100 adalah skala prioritas verifikasi sensor internal proyek (bukan ISPU/AQI).",
+    ], expanded=True)
 
 elif page == PAGES[1]:
     heading("Kenali data di balik prakiraan",
             "Statistik nilai teramati sebelum imputasi. Kode −200 dan sel kosong dihitung sebagai data hilang.")
+    guide_panel("Penjelasan data, kode −200, dan prinsip anti data leakage", [
+        "**Kode hilang (−200):** Pada dataset asli UCI, nilai `−200` menandakan kegagalan pembacaan sensor. Nilai ini diubah menjadi `NaN` agar tidak merusak statistik maupun pelatihan.",
+        "**Alasan data dikeluarkan:** Kolom `NMHC(GT)` memiliki 90,2% data hilang (8.443/9.357 jam) sehingga tidak valid diimputasi; 2 kolom kosong ujung CSV UCI dihapus; baris dengan target hilang dikeluarkan dari label evaluasi.",
+        "**Pembagian kronologis (70% / 15% / 15%):** Data dibagi berurutan waktu (Latih → Validasi → Uji) tanpa pengacakan acak. Median imputasi dan standardisasi z-score dihitung **hanya dari data latih**.",
+        "**Tab Korelasi 12 fitur:** Menunjukkan kolinearitas (korelasi tinggi antar sensor MOS dan GT) yang menjadi dasar mengapa GA dapat menyederhanakan fitur tanpa mengorbankan akurasi.",
+    ], expanded=False)
     var = st.selectbox("Variabel", list(summary.index), index=list(summary.index).index("CO(GT)"))
     item = summary.loc[var]
     a, b, c, d = st.columns(4)
@@ -195,8 +228,8 @@ elif page == PAGES[1]:
         fig.update_xaxes(title=var)
         show(fig)
 
-    quality, excluded, split, custom = st.tabs([
-        "Kelengkapan data", "Data & fitur tidak digunakan", "Pembagian waktu", "Eksplorasi CSV"
+    quality, corr_tab, excluded, split, custom = st.tabs([
+        "Kelengkapan data", "Korelasi 12 fitur", "Data & fitur tidak digunakan", "Pembagian waktu", "Eksplorasi CSV"
     ])
     with quality:
         missing = (summary.missing / stats['rows'] * 100).sort_values()
@@ -209,6 +242,20 @@ elif page == PAGES[1]:
         quality_table["hilang (%)"] = summary.missing / stats['rows'] * 100
         st.dataframe(quality_table.round(2), width="stretch")
         st.download_button("Unduh statistik data", quality_table.to_csv(), "kualitas_data.csv", "text/csv")
+    with corr_tab:
+        if "corr_matrix" in stats and "corr_labels" in stats:
+            st.subheader("Matriks korelasi Pearson (12 kandidat fitur)")
+            st.caption("Kolinearitas tinggi antar kanal MOS dan Ground Truth menjelaskan mengapa GA dapat memangkas fitur redundan.")
+            fig = go.Figure(data=go.Heatmap(
+                z=stats["corr_matrix"], x=stats["corr_labels"], y=stats["corr_labels"],
+                colorscale="RdBu", zmid=0, zmin=-1, zmax=1,
+                text=[[f"{v:.2f}" for v in row] for row in stats["corr_matrix"]],
+                texttemplate="%{text}", textfont=dict(size=9),
+            ))
+            fig.update_layout(height=480, margin=dict(l=20, r=20, t=20, b=20), template="plotly_white")
+            show(fig, key="eda_corr_heatmap")
+        else:
+            st.info("Matriks korelasi belum tersedia pada artefak ini.")
     with excluded:
         st.subheader("Kolom yang dikeluarkan sebelum pemodelan")
         st.dataframe(pd.DataFrame(stats["excluded_columns"]), hide_index=True, width="stretch")
@@ -247,6 +294,12 @@ elif page == PAGES[1]:
 elif page == PAGES[2]:
     heading("Seleksi fitur dengan GA",
             "Algoritma genetika menyeleksi subset optimal dari 12 kandidat fitur (8 sensor/cuaca + 4 GT historis).")
+    guide_panel("Penjelasan Algoritma Genetika (GA) & fitur yang tidak digunakan", [
+        "**Tujuan GA:** Mencari kombinasi fitur paling informatif dari 12 kanal kandidat dengan kromosom biner 12-bit (`1` = dipakai, `0` = tidak dipakai).",
+        "**Fungsi fitness:** `RMSE validasi + penalti × (k / 12)` (semakin kecil semakin baik). Penalti ini mencegah model menyimpan fitur yang kontribusinya tipis atau redundan.",
+        "**Arti fitur tidak digunakan:** Fitur di tabel kanan bukan berarti tidak berguna secara fisik, melainkan **kolinear/redundan** dengan fitur terpilih lain sehingga penambahannya tidak menurunkan RMSE validasi melampaui penalti kompleksitas.",
+        "**Pembanding adil:** Seluruh 12 fitur tetap digunakan pada model pembanding **RNN dasar** dan **PSO + RNN**.",
+    ], expanded=False)
     t_name = st.radio("Target seleksi fitur", TARGET_KEYS, format_func=TARGET_LABELS.get, horizontal=True)
     tres = info["targets"][t_name]
     unit = tres["unit"]
@@ -272,35 +325,40 @@ elif page == PAGES[2]:
         "Pelatihan baru": g["new_fits"],
     } for g in tres["ga"]], hide_index=True, width="stretch")
 
+    fa_df = pd.DataFrame(tres.get("feature_analysis", []))
     left, right = st.columns(2)
     with left:
         st.subheader("Fitur terpilih (dipakai GA + RNN & Hibrida)")
-        st.dataframe([{
-            "Kanal": name,
-            "Kelompok": "GT historis" if name in GT_FEATURES else "Sensor/Cuaca",
-            "Peran": FEATURE_ROLES.get(name, ""),
-        } for name in selected_feats], hide_index=True, width="stretch")
+        if not fa_df.empty:
+            st.dataframe(fa_df[fa_df["terpilih"]][["fitur", "kelompok", "korelasi_target", "penjelasan"]],
+                         hide_index=True, width="stretch")
+        else:
+            st.dataframe([{"Kanal": name, "Peran": FEATURE_ROLES.get(name, "")} for name in selected_feats],
+                         hide_index=True, width="stretch")
     with right:
         st.subheader("Fitur tidak digunakan oleh model GA / Hibrida")
-        st.dataframe([{
-            "Kanal": name,
-            "Kelompok": "GT historis" if name in GT_FEATURES else "Sensor/Cuaca",
-            "Alasan tidak dipilih GA": (
-                "Tidak menurunkan RMSE validasi secara signifikan melebihi penalti kompleksitas "
-                f"({ga_cfg['complexity_penalty']} × k/{len(FEATURES)}) atau redundan dengan kanal terpilih."
-            ),
-        } for name in unselected_feats], hide_index=True, width="stretch")
+        if not fa_df.empty:
+            st.dataframe(fa_df[~fa_df["terpilih"]][["fitur", "kelompok", "korelasi_target", "penjelasan"]],
+                         hide_index=True, width="stretch")
+        else:
+            st.dataframe([{"Kanal": name, "Alasan": "Redundan / kalah oleh penalti kompleksitas GA."}
+                          for name in unselected_feats], hide_index=True, width="stretch")
 
     st.caption(
         f"Konfigurasi GA: populasi {ga_cfg['population']}, {ga_cfg['generations']} generasi, "
         f"turnamen k={ga_cfg['tournament_k']}, crossover {ga_cfg['crossover_rate']}, "
         f"mutasi per bit {ga_cfg['mutation_rate']}, elitisme {ga_cfg['elitism']}. "
-        f"Catatan: fitur yang tidak dipilih GA tetap dipakai pada model pembanding RNN dasar dan PSO + RNN (12 fitur)."
+        "Fitur yang tidak dipilih GA tetap dipakai pada model pembanding RNN dasar dan PSO + RNN (12 fitur)."
     )
 
 elif page == PAGES[3]:
     heading("Optimasi hiperparameter dengan PSO",
             "Kawanan partikel mengeksplorasi 6 hiperparameter RNN: panjang riwayat, unit, learning rate, dropout, batch size, dan L2.")
+    guide_panel("Penjelasan 6 hiperparameter RNN & parameter internal PSO", [
+        "**6 hiperparameter yang dioptimasi:** `length` (panjang jendela riwayat 4/6/8 jam), `units` (jumlah neuron tersembunyi `tanh`), `lr` (laju belajar Adam), `dropout` (regularisasi acak), `batch_size` (ukuran mini-batch), dan `l2` (penalti bobot untuk mencegah overfitting).",
+        "**Parameter internal PSO:** Bobot inersia (`w = 0,65`) menjaga momentum partikel, `c1 = 1,40` menarik partikel ke posisi terbaik pribadinya (*pbest*), `c2 = 1,40` menarik ke solusi terbaik kawanan (*gbest*), dan `v_max = 0,35` membatasi lonjakan kecepatan.",
+        "**Anti-leakage evaluasi:** Seluruh fitness PSO dihitung murni pada himpunan **Validasi**, bukan pada himpunan Uji.",
+    ], expanded=False)
     c1, c2 = st.columns(2)
     t_name = c1.radio("Target", TARGET_KEYS, format_func=TARGET_LABELS.get, horizontal=True, key="pso_target")
     choice = c2.radio("Ruang fitur", ["Hasil GA", "Seluruh 12 kanal"], horizontal=True, key="pso_space")
@@ -351,8 +409,13 @@ elif page == PAGES[3]:
     st.caption("Fitness PSO dievaluasi murni pada data validasi (bukan data uji) untuk mencegah kebocoran evaluasi.")
 
 elif page == PAGES[4]:
-    heading("Di dalam jaringan saraf",
-            "RNN Elman mempelajari urutan sensor dan GT historis; checkpoint dipilih dari galat validasi.")
+    heading("Di dalam jaringan saraf (Residual Elman RNN)",
+            "Residual Elman RNN memadukan memori rekuren tanh dengan skip-connection linear t−1 dan Cosine LR decay.")
+    guide_panel("Penjelasan arsitektur Residual Elman RNN & cara membaca kurva belajar", [
+        "**Residual Elman RNN:** Memadukan lapisan rekuren `tanh` (mempelajari pola urutan jam `t−L…t−1`) dengan *linear skip-connection* langsung dari pembacaan terakhir `t−1` agar prediksi tetap stabil terhadap pergeseran level musiman.",
+        "**Cosine Annealing LR:** Laju belajar diturunkan halus mengikuti kurva kosinus hingga 10% dari nilai awal untuk konvergensi yang stabil.",
+        "**Kurva pembelajaran:** Garis vertikal putus-putus menandai **epoch checkpoint terbaik** berdasarkan MSE validasi terendah (*early stopping* mencegah *overfitting*).",
+    ], expanded=False)
     c1, c2 = st.columns(2)
     t_name = c1.radio("Target", TARGET_KEYS, format_func=TARGET_LABELS.get, horizontal=True, key="nn_target")
     key = c2.selectbox("Model", list(MODELS), format_func=MODELS.get, index=3)
@@ -361,8 +424,8 @@ elif page == PAGES[4]:
     model = tres["models"][key]
     p = model["params"]
     st.caption(
-        f"{p['length']} jam × {len(model['features'])} kanal → {p['units']} unit tanh → {t_name} t+1. "
-        f"lr={p['lr']} · dropout={p['dropout']} · batch_size={p['batch_size']} · l2={p['l2']} · "
+        f"{p['length']} jam × {len(model['features'])} kanal → {p['units']} unit tanh + skip linear → {t_name} t+1. "
+        f"lr={p['lr']} (Cosine decay) · dropout={p['dropout']} · batch_size={p['batch_size']} · l2={p['l2']} · "
         f"checkpoint epoch {model['best_epoch']}."
     )
     for col, label, value in zip(st.columns(3), [f"MAE uji ({unit})", f"RMSE uji ({unit})", "R² uji"],
@@ -386,9 +449,15 @@ elif page == PAGES[5]:
     heading("Aturan fuzzy Mamdani (CO + NOx)",
             "Dua puluh lima aturan Mamdani (5×5) menggabungkan prakiraan CO(GT) dan NOx(GT) menjadi prioritas verifikasi sensor.")
     st.caption("Skor 0–100 memakai skala internal proyek untuk prioritas verifikasi sensor, bukan AQI/ISPU.")
+    guide_panel("Penjelasan Sistem Fuzzy Mamdani 2-Input (CO + NOx)", [
+        "**4 tahap Mamdani:** (1) *Fuzzifikasi* nilai `CO(GT)` dan `NOx(GT)` ke 5 himpunan segitiga (*Rendah* s.d. *Sangat tinggi*), (2) *Inferensi* 25 aturan (5×5) memakai operator `AND = min`, (3) *Agregasi* memakai `max`, dan (4) *Defuzzifikasi* metode **Centroid** pada 201 titik grid (0–100).",
+        "**Cara membaca Heatmap 2D:** Warna makin merah menandakan skor prioritas makin tinggi. Tanda bintang hitam menunjukkan posisi kombinasi `(CO, NOx)` dari slider saat ini.",
+        "**Aturan konservatif:** Jika salah satu polutan tinggi atau keduanya meningkat bersamaan, prioritas verifikasi dinaikkan untuk mencegah lonjakan polusi terlewat.",
+        "**Batasan:** Skor 0–100 adalah indikator prioritas verifikasi sensor internal proyek, bukan standar resmi ISPU/AQI.",
+    ], expanded=False)
     s1, s2 = st.columns(2)
-    co_val = s1.slider("CO(GT) untuk memeriksa aturan (mg/m³)", 0.0, 15.0, 3.0, 0.1)
-    nox_val = s2.slider("NOx(GT) untuk memeriksa aturan (ppb)", 0.0, 1200.0, 200.0, 10.0)
+    co_val = s1.slider("CO(GT) untuk memeriksa aturan (mg/m³)", 0.0, 12.0, 3.0, 0.1)
+    nox_val = s2.slider("NOx(GT) untuk memeriksa aturan (ppb)", 0.0, 1000.0, 200.0, 10.0)
     score, idx, deg_co, deg_nox, rule_act, _out_strength, agg = fuzzy_detail(co_val, nox_val)
 
     a, b = st.columns(2)
@@ -398,8 +467,8 @@ elif page == PAGES[5]:
     c1, c2, c3 = st.columns(3)
     with c1, st.container(border=True):
         st.subheader("Keanggotaan CO(GT)")
-        x_co = np.linspace(0, 15, 181)
-        fig = figure("Derajat keanggotaan", 300)
+        x_co = np.linspace(0, 12, 181)
+        fig = figure("Derajat keanggotaan", 280)
         for i, vals in enumerate(memberships(x_co, CO_CENTERS).T):
             fig.add_trace(go.Scatter(x=x_co, y=vals, name=LEVELS[i]))
         fig.add_vline(x=co_val, line_dash="dot")
@@ -407,8 +476,8 @@ elif page == PAGES[5]:
         show(fig, key="fuzzy_co_mf")
     with c2, st.container(border=True):
         st.subheader("Keanggotaan NOx(GT)")
-        x_nox = np.linspace(0, 1200, 241)
-        fig = figure("Derajat keanggotaan", 300)
+        x_nox = np.linspace(0, 1000, 201)
+        fig = figure("Derajat keanggotaan", 280)
         for i, vals in enumerate(memberships(x_nox, NOX_CENTERS).T):
             fig.add_trace(go.Scatter(x=x_nox, y=vals, name=LEVELS[i]))
         fig.add_vline(x=nox_val, line_dash="dot")
@@ -416,7 +485,7 @@ elif page == PAGES[5]:
         show(fig, key="fuzzy_nox_mf")
     with c3, st.container(border=True):
         st.subheader("Agregasi & centroid")
-        fig = figure("Derajat keanggotaan", 300)
+        fig = figure("Derajat keanggotaan", 280)
         for i, vals in enumerate(memberships(GRID, OUT_CENTERS).T):
             fig.add_trace(go.Scatter(x=GRID, y=vals, name=LEVELS[i], opacity=0.4))
         fig.add_trace(go.Scatter(x=GRID, y=agg, name="Agregasi", fill="tozeroy", line=dict(color=COLORS[0])))
@@ -424,13 +493,29 @@ elif page == PAGES[5]:
         fig.update_xaxes(title="Skor prioritas (0–100)")
         show(fig, key="fuzzy_agg")
 
-    st.subheader("Matriks 25 aturan Mamdani (Baris = CO, Kolom = NOx)")
-    matrix_df = pd.DataFrame(
-        [[LEVELS[RULE_MATRIX[i][j]] for j in range(5)] for i in range(5)],
-        index=[f"CO: {lvl}" for lvl in LEVELS],
-        columns=[f"NOx: {lvl}" for lvl in LEVELS],
-    )
-    st.dataframe(matrix_df, width="stretch")
+    surf_col, mat_col = st.columns([1.15, 1.35])
+    with surf_col, st.container(border=True):
+        st.subheader("Permukaan keputusan 2D (CO × NOx)")
+        co_g, nox_g, z_surf = fuzzy_surface_grid()
+        fig_s = go.Figure(data=go.Heatmap(
+            x=co_g, y=nox_g, z=z_surf, colorscale="YlOrRd", zmin=0, zmax=100,
+            colorbar=dict(title="Skor"),
+        ))
+        fig_s.add_trace(go.Scatter(
+            x=[co_val], y=[nox_val], mode="markers", name="Posisi slider",
+            marker=dict(color="#0f172a", size=13, symbol="star", line=dict(color="white", width=1.5)),
+        ))
+        fig_s.update_layout(height=340, margin=dict(l=16, r=16, t=20, b=20), template="plotly_white",
+                            xaxis_title="CO(GT) (mg/m³)", yaxis_title="NOx(GT) (ppb)")
+        show(fig_s, key="fuzzy_surface_2d")
+    with mat_col, st.container(border=True):
+        st.subheader("Matriks 25 aturan Mamdani (CO × NOx)")
+        matrix_df = pd.DataFrame(
+            [[LEVELS[RULE_MATRIX[i][j]] for j in range(5)] for i in range(5)],
+            index=[f"CO: {lvl}" for lvl in LEVELS],
+            columns=[f"NOx: {lvl}" for lvl in LEVELS],
+        )
+        st.dataframe(matrix_df, width="stretch")
 
     active_rows = []
     for i in range(5):
@@ -450,21 +535,29 @@ elif page == PAGES[5]:
 
 elif page == PAGES[6]:
     heading("Coba prakiraan CO & NOx satu jam ke depan",
-            "Gunakan contoh sensor asli atau unggah riwayat Anda. Grafik CO(GT) dan NOx(GT) ditampilkan langsung setelah prakiraan.")
-    req_len = max(co_res["models"]["hybrid"]["params"]["length"], nox_res["models"]["hybrid"]["params"]["length"])
-    st.caption(f"Minimal {req_len} jam berurutan · timestamp tanpa zona waktu, tepat pada jam penuh · "
-               "−200 atau sel kosong untuk nilai hilang. Prioritas fuzzy memakai 2 input (CO + NOx).")
+            "Pilih model, ubah nilai sensor atau unggah CSV, lalu lihat prakiraan CO(GT), NOx(GT), interval kepercayaan 90%, dan prioritas Fuzzy.")
+    guide_panel("Panduan simulasi prakiraan & arti Interval Kepercayaan 90%", [
+        "**Pemilih 4 model:** Kamu dapat membandingkan langsung hasil prakiraan `CO(GT)`, `NOx(GT)`, dan skor Fuzzy dari **RNN dasar**, **GA + RNN**, **PSO + RNN**, dan **GA + PSO + RNN** pada masukan yang sama.",
+        "**Interval Kepercayaan 90% (PI 90%):** Batang galat / pita bayangan pada grafik menunjukkan rentang ketidakpastian `±1,645 × RMSE validasi` (dibatasi `≥ 0`), membantu menilai batas atas potensi lonjakan polutan.",
+        "**Syarat masukan valid:** Timestamp harus berurutan tiap 1 jam penuh tanpa zona waktu; nilai hilang ditulis `−200` atau dikosongkan. Jika `<4` jam terakhir tidak lengkap, sistem otomatis memberi status **Data kurang**.",
+    ], expanded=False)
+    model_choice = st.radio("Model inferensi aktif", list(MODELS), format_func=MODELS.get, index=3, horizontal=True,
+                            key="infer_model_key")
+    req_len = max(co_res["models"][model_choice]["params"]["length"],
+                  nox_res["models"][model_choice]["params"]["length"])
+    st.caption(f"Model: **{MODELS[model_choice]}** · Minimal {req_len} jam berurutan · "
+               "−200 atau sel kosong untuk nilai hilang · Interval kepercayaan 90% dihitung dari RMSE validasi.")
     manual, batch, training = st.tabs(["Input manual", "Unggah CSV", "Pelatihan ulang"])
     with manual:
-        st.caption("Contoh di bawah berasal dari periode uji eksperimen aktif. Edit nilai lalu hitung ulang.")
+        st.caption("Contoh di bawah berasal dari periode uji eksperimen aktif (12 kanal lengkap). Edit nilai lalu hitung ulang.")
         sample = pd.read_csv(directory / "contoh_sensor.csv")
         edited = st.data_editor(sample, hide_index=True, width="stretch",
                                 key=f"manual_{directory.name}_{info['source_sha256'][:10]}")
-        signature = sha256((str(directory) + edited.to_csv(index=False)).encode()).hexdigest()
+        signature = sha256((str(directory) + model_choice + edited.to_csv(index=False)).encode()).hexdigest()
         if st.button("Hitung prakiraan", type="primary", key="predict_manual"):
             st.session_state.pop("manual_result", None)
             try:
-                out_df = forecast(edited, directory)
+                out_df = forecast(edited, directory, model_key=model_choice)
                 st.session_state["manual_result"] = (signature, out_df.iloc[-1])
             except (ValueError, TypeError, UnicodeError) as error:
                 st.error(str(error))
@@ -475,18 +568,19 @@ elif page == PAGES[6]:
                 st.warning(row.tindak_lanjut)
             else:
                 a, b, c = st.columns(3)
-                a.metric("Prakiraan CO(GT)", f"{row.CO_mg_m3:.3f} mg/m³")
-                b.metric("Prakiraan NOx(GT)", f"{row.NOx_ppb:.1f} ppb")
-                c.metric("Skor Fuzzy (CO + NOx)", f"{row.skor:.2f} / 100")
-                st.success(f"{row.timestamp_target} · {row.prioritas}. {row.tindak_lanjut}")
+                a.metric("Prakiraan CO(GT)", f"{row.CO_mg_m3:.3f} mg/m³",
+                         f"PI 90%: {row.CO_low:.2f} – {row.CO_high:.2f}")
+                b.metric("Prakiraan NOx(GT)", f"{row.NOx_ppb:.1f} ppb",
+                         f"PI 90%: {row.NOx_low:.0f} – {row.NOx_high:.0f}")
+                c.metric("Skor Fuzzy (CO + NOx)", f"{row.skor:.2f} / 100", row.prioritas)
+                st.success(f"{row.timestamp_target} · {MODELS[model_choice]} · {row.prioritas}. {row.tindak_lanjut}")
 
-                # Grafik riwayat + titik prakiraan untuk CO dan NOx setelah forecasting
                 hist_df = edited.copy()
                 hist_df["timestamp"] = pd.to_datetime(hist_df["timestamp"])
                 g1, g2 = st.columns(2)
                 with g1, st.container(border=True):
                     st.subheader("Grafik CO(GT) setelah forecasting")
-                    fig_co = figure("CO(GT) (mg/m³)", 280)
+                    fig_co = figure("CO(GT) (mg/m³)", 290)
                     if "CO(GT)" in hist_df.columns:
                         fig_co.add_trace(go.Scatter(
                             x=hist_df["timestamp"], y=hist_df["CO(GT)"].replace(-200, np.nan),
@@ -494,13 +588,17 @@ elif page == PAGES[6]:
                         ))
                     fig_co.add_trace(go.Scatter(
                         x=[row.timestamp_target], y=[row.CO_mg_m3], mode="markers",
-                        name="Prakiraan CO(t+1)", marker=dict(color=COLORS[0], size=12, symbol="star")
+                        name="Prakiraan CO(t+1) ± PI 90%",
+                        error_y=dict(type="data", symmetric=False,
+                                     array=[row.CO_high - row.CO_mg_m3],
+                                     arrayminus=[row.CO_mg_m3 - row.CO_low], color=COLORS[0]),
+                        marker=dict(color=COLORS[0], size=12, symbol="star"),
                     ))
                     fig_co.update_xaxes(title="Waktu")
                     show(fig_co, key="manual_co_chart")
                 with g2, st.container(border=True):
                     st.subheader("Grafik NOx(GT) setelah forecasting")
-                    fig_nox = figure("NOx(GT) (ppb)", 280)
+                    fig_nox = figure("NOx(GT) (ppb)", 290)
                     if "NOx(GT)" in hist_df.columns:
                         fig_nox.add_trace(go.Scatter(
                             x=hist_df["timestamp"], y=hist_df["NOx(GT)"].replace(-200, np.nan),
@@ -508,12 +606,16 @@ elif page == PAGES[6]:
                         ))
                     fig_nox.add_trace(go.Scatter(
                         x=[row.timestamp_target], y=[row.NOx_ppb], mode="markers",
-                        name="Prakiraan NOx(t+1)", marker=dict(color=COLORS[2], size=12, symbol="star")
+                        name="Prakiraan NOx(t+1) ± PI 90%",
+                        error_y=dict(type="data", symmetric=False,
+                                     array=[row.NOx_high - row.NOx_ppb],
+                                     arrayminus=[row.NOx_ppb - row.NOx_low], color=COLORS[2]),
+                        marker=dict(color=COLORS[2], size=12, symbol="star"),
                     ))
                     fig_nox.update_xaxes(title="Waktu")
                     show(fig_nox, key="manual_nox_chart")
         elif saved:
-            st.info("Masukan berubah. Klik Hitung prakiraan untuk memperbarui hasil.")
+            st.info("Masukan atau model berubah. Klik Hitung prakiraan untuk memperbarui hasil.")
 
     with batch:
         st.download_button("Unduh contoh CSV", (directory / "contoh_sensor.csv").read_bytes(),
@@ -521,7 +623,7 @@ elif page == PAGES[6]:
         csv = st.file_uploader("Riwayat per jam", type="csv")
         if csv is not None:
             try:
-                out = forecast(BytesIO(csv.getvalue()), directory)
+                out = forecast(BytesIO(csv.getvalue()), directory, model_key=model_choice)
                 a, b, c = st.columns(3)
                 a.metric("Jendela prediksi", len(out))
                 b.metric("CO tersedia", f"{out.CO_mg_m3.notna().sum()} / {len(out)}")
@@ -530,14 +632,24 @@ elif page == PAGES[6]:
                 if len(out) > 1:
                     g1, g2 = st.columns(2)
                     with g1:
-                        st.subheader("Grafik prakiraan CO(GT)")
+                        st.subheader("Grafik prakiraan CO(GT) + PI 90%")
                         fig_bco = figure("CO(GT) (mg/m³)", 290)
+                        fig_bco.add_trace(go.Scatter(x=out["timestamp_target"], y=out["CO_high"],
+                                                     line=dict(width=0), showlegend=False))
+                        fig_bco.add_trace(go.Scatter(x=out["timestamp_target"], y=out["CO_low"],
+                                                     fill="tonexty", fillcolor="rgba(21,155,130,0.16)",
+                                                     line=dict(width=0), name="PI 90%"))
                         fig_bco.add_trace(go.Scatter(x=out["timestamp_target"], y=out["CO_mg_m3"],
                                                      mode="lines+markers", name="CO(GT)", line=dict(color=COLORS[0])))
                         show(fig_bco, key="batch_co_chart")
                     with g2:
-                        st.subheader("Grafik prakiraan NOx(GT)")
+                        st.subheader("Grafik prakiraan NOx(GT) + PI 90%")
                         fig_bnox = figure("NOx(GT) (ppb)", 290)
+                        fig_bnox.add_trace(go.Scatter(x=out["timestamp_target"], y=out["NOx_high"],
+                                                      line=dict(width=0), showlegend=False))
+                        fig_bnox.add_trace(go.Scatter(x=out["timestamp_target"], y=out["NOx_low"],
+                                                      fill="tonexty", fillcolor="rgba(219,148,65,0.18)",
+                                                      line=dict(width=0), name="PI 90%"))
                         fig_bnox.add_trace(go.Scatter(x=out["timestamp_target"], y=out["NOx_ppb"],
                                                       mode="lines+markers", name="NOx(GT)", line=dict(color=COLORS[2])))
                         show(fig_bnox, key="batch_nox_chart")
@@ -568,6 +680,22 @@ elif page == PAGES[6]:
 else:
     heading("Perbandingan 4 model (CO & NOx)",
             "Evaluasi adil keempat model (RNN dasar, GA + RNN, PSO + RNN, GA + PSO + RNN) ditambah pembanding Persistensi.")
+    guide_panel("Penjelasan metrik evaluasi & cara membaca perbandingan 4 model", [
+        "**MAE (Mean Absolute Error):** Rata-rata selisih absolut antara prediksi dan aktual (satuan sama dengan target; makin kecil makin baik).",
+        "**RMSE (Root Mean Squared Error):** Memberi bobot lebih berat pada kesalahan besar/lonjakan ekstrem (makin kecil makin baik).",
+        "**R² (Koefisien Determinasi):** Proporsi variasi data aktual yang berhasil dijelaskan model (mendekati `1,0` makin baik).",
+        "**Bias:** Rata-rata `(prediksi − aktual)`. Nilai positif berarti cenderung menaksir lebih tinggi (*over-predict*), negatif berarti lebih rendah (*under-predict*); mendekati `0` paling seimbang.",
+        "**Persistensi:** Model pembanding naif yang mengasumsikan nilai jam `t` sama dengan jam `t−1`. Model ML dianggap berhasil bila mengungguli Persistensi pada target uji yang identik.",
+    ], expanded=False)
+    with st.expander("Ringkasan berdampingan CO(GT) vs NOx(GT)", expanded=False):
+        s_co, s_nox = st.columns(2)
+        with s_co:
+            st.markdown("**CO(GT) · mg/m³**")
+            st.dataframe(co_table.round(4), hide_index=True, width="stretch")
+        with s_nox:
+            st.markdown("**NOx(GT) · ppb**")
+            st.dataframe(nox_table.round(4), hide_index=True, width="stretch")
+
     t_name = st.radio("Target evaluasi", TARGET_KEYS, format_func=TARGET_LABELS.get, horizontal=True, key="cmp_target")
     unit = TARGET_UNITS[t_name]
     table = co_table if t_name == "CO(GT)" else nox_table

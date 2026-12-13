@@ -33,7 +33,7 @@ from optimize import GA_CONFIG, PENALTY, PSO_CONFIG, SEEDS, genetic, swarm
 from recurrent import BASE, fit
 
 MODELS = {"baseline": "RNN dasar", "ga": "GA + RNN", "pso": "PSO + RNN", "hybrid": "GA + PSO + RNN"}
-SEARCH_N, SEARCH_EPOCHS, FINAL_EPOCHS, PATIENCE = 1024, 5, 32, 7
+SEARCH_N, SEARCH_EPOCHS, FINAL_EPOCHS, PATIENCE = 2048, 8, 50, 9
 
 
 def metrics(y, p):
@@ -70,10 +70,13 @@ def data_summary(frame, folder):
             "edges": np.asarray(edges).tolist(),
         })
     frame.resample("D").mean().to_csv(folder / "daily.csv", float_format="%.5f")
+    corr = frame[FEATURES].corr().round(3)
     return {
         "rows": len(frame),
         "raw_columns": len(frame.columns) + 2,
         "summary": result,
+        "corr_labels": list(corr.columns),
+        "corr_matrix": corr.values.tolist(),
         "excluded_columns": EXCLUDED_COLUMNS,
         "excluded_data_rules": EXCLUDED_DATA_RULES,
         "from": str(frame.index[0]),
@@ -253,8 +256,18 @@ def run(frame, out, digest, seeds=SEEDS):
             (int(i) for i in common_te if i >= 24 and frame[union_feats].iloc[i - 24:i].notna().all().all()),
             int(common_te[0]) if len(common_te) else int(te_sets["CO(GT)"][0]),
         )
-        demo = frame[union_feats].iloc[demo_id - max_len:demo_id]
+        max_all_len = max(
+            m["params"]["length"]
+            for t in TARGETS
+            for m in targets_out[t]["models"].values()
+        )
+        demo_id_all = next(
+            (int(i) for i in common_te if i >= max_all_len and frame[FEATURES].iloc[i - max_all_len:i].notna().all().all()),
+            demo_id,
+        )
+        demo = frame[FEATURES].iloc[demo_id_all - max_all_len:demo_id_all]
         demo.to_csv(folder / "contoh_sensor.csv")
+        demo_id = demo_id_all
 
         result = {
             "version": "uci-v2",

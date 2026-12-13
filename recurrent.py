@@ -1,25 +1,26 @@
-"""Elman RNN with backpropagation through time, Adam, L2 weight decay, and portable NumPy weights."""
+"""Residual Elman RNN with BPTT, Adam, Cosine LR decay, L2 weight decay, and portable NumPy weights."""
 import numpy as np
 
 BASE = {
     "length": 6,
-    "units": 12,
+    "units": 16,
     "lr": 0.003,
     "dropout": 0.10,
     "batch_size": 128,
-    "l2": 0.0,
+    "l2": 1e-4,
 }
 
 
 def init_params(n_features, hidden, rng):
     def weight(a, b):
-        lim = np.sqrt(6 / (a + b))
+        lim = np.sqrt(6.0 / (a + b))
         return rng.uniform(-lim, lim, (a, b)).astype("float32")
     return {
         "wx": weight(n_features, hidden),
         "wh": weight(hidden, hidden) * 0.65,
         "bh": np.zeros(hidden, "float32"),
         "wy": weight(hidden, 1).ravel(),
+        "ws": np.zeros(n_features, "float32"),  # linear residual skip from last timestep t-1
         "by": np.zeros(1, "float32"),
     }
 
@@ -32,7 +33,10 @@ def hidden_states(x, p):
 
 
 def predict(x, p):
-    return hidden_states(x, p)[-1] @ p["wy"] + p["by"]
+    out = hidden_states(x, p)[-1] @ p["wy"] + p["by"]
+    if "ws" in p:
+        out = out + x[:, -1, :] @ p["ws"]
+    return out
 
 
 def fit(x, y, vx, vy, config, seed, epochs, patience):
@@ -45,20 +49,26 @@ def fit(x, y, vx, vy, config, seed, epochs, patience):
     batch_size = int(config.get("batch_size", 128))
     l2 = float(config.get("l2", 0.0))
     dropout = float(config["dropout"])
-    lr = float(config["lr"])
+    base_lr = float(config["lr"])
 
     for epoch in range(1, epochs + 1):
+        # Cosine annealing learning rate down to 10% of base_lr for smooth convergence
+        cos_factor = 0.5 * (1.0 + np.cos(np.pi * (epoch - 1) / max(epochs, 1)))
+        lr = base_lr * (0.10 + 0.90 * cos_factor)
         order = rng.permutation(len(x))
         for start in range(0, len(order), batch_size):
             ids = order[start:start + batch_size]
             batch = x[ids]
+            last_x = batch[:, -1, :]
             states = hidden_states(batch, p)
             keep = 1.0 - dropout
             mask = (rng.random(states[-1].shape) < keep).astype("float32") / keep
             output = states[-1] * mask
-            error = (2.0 / len(ids)) * (output @ p["wy"] + p["by"] - y[ids])
+            pred = output @ p["wy"] + last_x @ p["ws"] + p["by"]
+            error = (2.0 / len(ids)) * (pred - y[ids])
             grads = {
                 "wy": output.T @ error,
+                "ws": last_x.T @ error,
                 "by": np.atleast_1d(error.sum()),
                 "wx": np.zeros_like(p["wx"]),
                 "wh": np.zeros_like(p["wh"]),
@@ -72,7 +82,7 @@ def fit(x, y, vx, vy, config, seed, epochs, patience):
                 grads["bh"] += dz.sum(axis=0)
                 dh = dz @ p["wh"].T
             if l2 > 0.0:
-                for wkey in ("wx", "wh", "wy"):
+                for wkey in ("wx", "wh", "wy", "ws"):
                     grads[wkey] = grads[wkey] + (2.0 * l2) * p[wkey]
             step += 1
             for key, grad in grads.items():
