@@ -231,10 +231,20 @@ if page == PAGES[0]:
         st.subheader("Aktual & prakiraan CO(GT)")
         st.caption(f"{home_hours} jam awal periode uji · satuan mg/m³")
         preview_chart(predictions_map["CO(GT)"], home_models, "CO(GT)", home_hours, chart_key="home_co")
+        st.caption(
+            "**Cara membaca grafik:** Garis **Aktual** menunjukkan konsentrasi CO(GT) sebenarnya dari sensor rujukan, "
+            "sedangkan garis berwarna menunjukkan hasil prediksi 1 jam ke depan dari tiap model. Semakin rapat garis model "
+            "mengikuti lekukan puncak dan lembah garis aktual, semakin akurat prakiraannya."
+        )
     with c_right, st.container(border=True):
         st.subheader("Aktual & prakiraan NOx(GT)")
         st.caption(f"{home_hours} jam awal periode uji · satuan ppb")
         preview_chart(predictions_map["NOx(GT)"], home_models, "NOx(GT)", home_hours, chart_key="home_nox")
+        st.caption(
+            "**Cara membaca grafik:** Menampilkan perbandingan nilai aktual dan hasil prakiraan gas Nitrogen Oksida "
+            "(NOx dalam satuan ppb) pada periode uji yang sama. Geser *slider* durasi di atas atau filter pilihan model "
+            "untuk melihat ketepatan masing-masing model saat terjadi lonjakan polusi."
+        )
 
     t_left, t_right = st.columns(2)
     with t_left, st.container(border=True):
@@ -307,6 +317,12 @@ elif page == PAGES[1]:
             ))
         fig.update_xaxes(rangeslider=dict(visible=True, thickness=0.08))
         show(fig, key="eda_daily_chart")
+        extra_cmp = f" Garis putus-putus pada sumbu kanan menampilkan pembanding **{cmp_var}**." if cmp_var != "(Tanpa pembanding)" else ""
+        st.caption(
+            f"**Penjelasan grafik tren:** Menampilkan rata-rata harian **{var}** sepanjang periode perekaman. "
+            f"Bagian garis yang terputus menandakan hari tanpa data valid (`-200`) yang dibiarkan kosong tanpa interpolasi. "
+            f"Gunakan penggeser rentang di bagian bawah grafik untuk memperbesar periode tertentu.{extra_cmp}"
+        )
 
     with right, st.container(border=True):
         st.subheader("Distribusi pengukuran")
@@ -317,6 +333,11 @@ elif page == PAGES[1]:
                                  marker_color=COLORS[0], name=var))
         fig.update_xaxes(title=var)
         show(fig, key="eda_hist_chart")
+        st.caption(
+            f"**Penjelasan histogram:** Menunjukkan sebaran frekuensi nilai terukur **{var}**. Batang yang paling tinggi "
+            f"menunjukkan rentang nilai yang paling sering muncul sehari-hari (di sekitar median {number(item['median'], 2)}), "
+            "sedangkan ekor di sisi kanan menunjukkan kejadian lonjakan atau nilai ekstrem."
+        )
 
     quality, corr_tab, split, custom = st.tabs(["Kelengkapan data (-200)", "Korelasi 13 variabel", "Pembagian waktu (827 baris)", "Eksplorasi CSV"])
     with quality:
@@ -327,6 +348,11 @@ elif page == PAGES[1]:
                              text=[f"{v:.1f}%" for v in missing], textposition="outside", cliponaxis=False))
         fig.update_xaxes(title="Data hilang (%)", range=[0, 112])
         show(fig, key="eda_missing_chart")
+        st.caption(
+            "**Penjelasan grafik kelengkapan:** Setiap batang menunjukkan persentase jam yang bernilai hilang (`-200`) "
+            "dari total 9.357 jam dataset mentah. Variabel di bagian atas (seperti `NMHC(GT)`) memiliki tingkat kekosongan "
+            "tertinggi sehingga menyisakan 827 baris *complete-case* saat seluruh kanal dipertahankan tanpa imputasi."
+        )
         q_tbl = summary[["peran", "observed", "missing", "min", "median", "max"]].copy()
         q_tbl["hilang (%)"] = (summary.missing / raw_rows * 100).round(2)
         st.dataframe(q_tbl, width="stretch")
@@ -343,6 +369,12 @@ elif page == PAGES[1]:
                           template=p["plotly_template"], paper_bgcolor=p["surface"], plot_bgcolor=p["surface"],
                           font=dict(color=p["text"]))
         show(fig, key="eda_corr_heatmap")
+        st.caption(
+            "**Penjelasan peta korelasi (Heatmap):** Menampilkan koefisien korelasi Pearson (-1 hingga +1) antar 13 variabel. "
+            "**Merah tua (+1)** berarti kedua variabel naik bersamaan secara kuat, **biru tua (-1)** berarti berlawanan arah, "
+            "dan **putih (0)** berarti hampir tidak saling berhubungan. Variabel dengan korelasi tinggi terhadap `CO(GT)` dan "
+            "`NOx(GT)` cenderung menjadi kandidat kuat pada seleksi fitur GA."
+        )
 
     with split:
         split_table = pd.DataFrame(stats["splits"]).T.rename(
@@ -362,6 +394,10 @@ elif page == PAGES[1]:
                 fig_u = figure(column, 320)
                 fig_u.add_trace(go.Scatter(x=aligned.index, y=aligned[column], mode="lines", name=column, connectgaps=False))
                 show(fig_u, key="eda_custom_line")
+                st.caption(
+                    f"**Penjelasan grafik CSV unggahan:** Menampilkan deret waktu per jam untuk kolom **{column}** dari "
+                    "berkas yang kamu unggah. Celah kosong pada garis menandakan jam yang tidak memiliki pembacaan sensor."
+                )
             except (ValueError, TypeError, UnicodeError) as error:
                 st.error(str(error))
 
@@ -391,6 +427,11 @@ elif page == PAGES[2]:
     with st.container(border=True):
         st.subheader("Perkembangan Fitness Terbaik GA (Multi-Seed)")
         show(history_chart(info["ga"], "Generasi", "Fitness Validasi (RMSE + Penalti)"), key="ga_conv_chart")
+        st.caption(
+            "**Cara membaca grafik konvergensi GA:** Sumbu mendatar adalah urutan **generasi evolusi**, sedangkan sumbu tegak "
+            "adalah nilai **Fitness Validasi** (RMSE ditambah penalti jumlah fitur — **semakin rendah semakin baik**). "
+            "Kurva yang turun lalu mendatar menandakan GA berhasil menemukan subset fitur optimal yang stabil di berbagai *seed* acak."
+        )
 
     st.dataframe([{
         "Seed": g["seed"],
@@ -449,6 +490,11 @@ elif page == PAGES[3]:
     with st.container(border=True):
         st.subheader(f"Konvergensi Pencarian PSO ({choice})")
         show(history_chart(logs, "Iterasi Swarm", "RMSE Validasi Terbaik (Skala MinMax)"), key="pso_conv_chart")
+        st.caption(
+            "**Cara membaca grafik konvergensi PSO:** Sumbu mendatar menunjukkan **iterasi pergerakan kawanan partikel**, "
+            "dan sumbu tegak adalah **RMSE Validasi terbaik (`gBest`)** dalam skala normalisasi MinMax (**semakin kecil semakin baik**). "
+            "Penurunan garis membuktikan kawanan partikel berhasil menemukan kombinasi 6 hyperparameter RNN yang lebih akurat dibandingkan posisi awal."
+        )
 
     st.subheader("Hasil hiperparameter terbaik per seed")
     st.dataframe([{
@@ -538,9 +584,19 @@ elif page == PAGES[4]:
         fig.add_vline(x=model["best_epoch"], line_dash="dot", line_color="#718192")
         fig.update_xaxes(title="Epoch")
         show(fig, key="nn_loss_chart")
+        st.caption(
+            f"**Cara membaca kurva pembelajaran:** Membandingkan error (*Mean Squared Error*) pada data **Latih** dan "
+            f"**Validasi** di setiap epoch. Garis putus-putus vertikal di **Epoch {model['best_epoch']}** menandai titik "
+            "error validasi terendah tempat bobot terbaik model disimpan untuk mencegah *overfitting*."
+        )
     with right, st.container(border=True):
         st.subheader(f"Aktual & prakiraan {t_name}")
         preview_chart(predictions_map[t_name], key, t_name, 168, chart_key=f"nn_{t_name}_{key}")
+        st.caption(
+            f"**Cara membaca grafik uji:** Menampilkan performa model **{MODELS[key]}** dalam mengikuti pola fluktuasi "
+            f"jam-jaman **{t_name}** selama 168 jam (7 hari) periode uji. Kedekatan kedua kurva mencerminkan nilai "
+            f"RMSE ({number(m_test['rmse'])} {unit}) dan R² ({number(m_test['r2'])})."
+        )
 
 # ==============================================================================
 # PAGE 5: ATURAN FUZZY (COLAB 5-LEVEL)
@@ -550,6 +606,13 @@ elif page == PAGES[5]:
         "Aturan fuzzy Mamdani 5-Level (CO + NOx)",
         "Implementasi langsung fungsi fuzzy_mamdani_5level dari Colab (CO 0–15 mg/m³ & NOx 0–1200 ppb).",
     )
+    guide_panel("Cara Membaca 4 Grafik Sistem Fuzzy Mamdani", [
+        "**1. Grafik Keanggotaan CO(GT) & NOx(GT) (Fuzzifikasi):** Mengubah nilai konsentrasi polutan dari *slider* menjadi derajat keanggotaan (0 sampai 1) pada 5 kategori: *Sangat Rendah, Rendah, Sedang, Tinggi, dan Sangat Tinggi*.",
+        "**2. Grafik Agregasi & Centroid (Inferensi & Defuzzifikasi):** Menggabungkan seluruh aturan (*rules*) yang aktif menjadi area terarsir, lalu mencari titik tengah massa (*centroid*) sebagai **Skor Prioritas (0–100)**.",
+        "**3. Peta Keputusan Fuzzy 2-Input (CO × NOx):** Menampilkan seluruh kombinasi CO dan NOx sekaligus. Warna hijau menandakan kondisi aman (skor rendah), sedangkan kuning hingga merah menandakan prioritas penanganan tinggi.",
+        "**Garis putus-putus & ikon bintang (★):** Menunjukkan posisi nilai *slider* CO dan NOx yang sedang diuji saat ini.",
+    ], expanded=True)
+
     if "fz_co" not in st.session_state:
         st.session_state["fz_co"] = 3.0
     if "fz_nox" not in st.session_state:
@@ -575,6 +638,10 @@ elif page == PAGES[5]:
         fig.add_vline(x=co_val, line_dash="dot")
         fig.update_xaxes(title="CO (mg/m³)")
         show(fig, key="fuzzy_co_mf")
+        st.caption(
+            f"**Fuzzifikasi CO:** Garis putus-putus di **{co_val:.1f} mg/m³** memotong kurva kategori untuk menentukan "
+            "derajat keanggotaan CO pada 5 level (0 = tidak termasuk, 1 = penuh)."
+        )
     with c2, st.container(border=True):
         st.subheader("Keanggotaan NOx(GT)")
         x_nox = np.linspace(0, 1200, 300)
@@ -584,6 +651,10 @@ elif page == PAGES[5]:
         fig.add_vline(x=nox_val, line_dash="dot")
         fig.update_xaxes(title="NOx (ppb)")
         show(fig, key="fuzzy_nox_mf")
+        st.caption(
+            f"**Fuzzifikasi NOx:** Garis putus-putus di **{nox_val:.0f} ppb** menunjukkan derajat keanggotaan NOx "
+            "pada 5 level. Titik potong inilah yang mengaktifkan aturan (*IF–THEN*) fuzzy."
+        )
     with c3, st.container(border=True):
         st.subheader("Agregasi & centroid")
         fig = figure("Derajat keanggotaan", 295)
@@ -593,6 +664,10 @@ elif page == PAGES[5]:
         fig.add_vline(x=score, line_dash="dot")
         fig.update_xaxes(title="Skor prioritas (0–100)")
         show(fig, key="fuzzy_agg")
+        st.caption(
+            f"**Defuzzifikasi Centroid:** Area terarsir adalah gabungan semua aturan aktif. Titik tengah massa area tersebut "
+            f"(garis putus-putus) menghasilkan skor akhir **{score:.2f} / 100** (**{LEVELS[idx]}**)."
+        )
 
     with st.container(border=True):
         st.subheader("Peta Keputusan Fuzzy 2-Input (CO × NOx)")
@@ -605,6 +680,11 @@ elif page == PAGES[5]:
                             paper_bgcolor=pal["surface"], plot_bgcolor=pal["surface"], font=dict(color=pal["text"]),
                             xaxis_title="CO(GT) (mg/m³)", yaxis_title="NOx(GT) (ppb)")
         show(fig_s, key="fuzzy_surface_2d")
+        st.caption(
+            f"**Peta Permukaan Keputusan:** Sumbu mendatar adalah CO(GT), sumbu tegak adalah NOx(GT), dan gradasi warna "
+            f"(hijau → kuning → merah) menunjukkan kenaikan skor prioritas (0–100). Ikon bintang (★) menandai posisi "
+            f"saat ini (**CO = {co_val:.1f} mg/m³**, **NOx = {nox_val:.0f} ppb**) dengan skor **{score:.2f}**."
+        )
 
 # ==============================================================================
 # PAGE 6: PREDIKSI DAN SIMULASI
@@ -665,6 +745,11 @@ elif page == PAGES[6]:
                     marker=dict(color=MODEL_COLORS[model_choice], size=13, symbol="star"),
                 ))
                 show(fig_co, key="manual_co_chart")
+                st.caption(
+                    f"**Cara membaca grafik CO(GT):** Garis solid adalah riwayat input sensor yang baru dimasukkan. "
+                    f"Titik **bintang (★)** adalah hasil prakiraan 1 jam ke depan (**{row.CO_mg_m3:.3f} mg/m³**), "
+                    f"dan batang vertikal (*error bar*) menunjukkan rentang ketidakpastian PI 90% (**{row.CO_low:.2f} – {row.CO_high:.2f} mg/m³**)."
+                )
             with g2, st.container(border=True):
                 st.subheader("Grafik NOx(GT) setelah forecasting")
                 fig_nox = figure("NOx(GT) (ppb)", 315)
@@ -679,6 +764,11 @@ elif page == PAGES[6]:
                     marker=dict(color=MODEL_COLORS[model_choice], size=13, symbol="star"),
                 ))
                 show(fig_nox, key="manual_nox_chart")
+                st.caption(
+                    f"**Cara membaca grafik NOx(GT):** Menunjukkan kesinambungan tren riwayat NOx dengan titik prediksi "
+                    f"jam target (**★ {row.NOx_ppb:.1f} ppb**) beserta batas bawah dan batas atas PI 90% "
+                    f"(**{row.NOx_low:.0f} – {row.NOx_high:.0f} ppb**)."
+                )
 
             if not cmp_4.empty:
                 st.subheader("Perbandingan hasil prakiraan 4 model pada jam target")
@@ -747,6 +837,11 @@ elif page == PAGES[7]:
             cliponaxis=False,
         ))
         show(fig_rmse, key=f"cmp_rmse_{t_cmp}")
+        st.caption(
+            f"**Penjelasan grafik RMSE:** *Root Mean Squared Error* mengukur besar rata-rata kesalahan prediksi {t_cmp} "
+            f"(dalam satuan {unit_cmp}) dengan penalti lebih besar pada kesalahan ekstrem. **Batang yang paling pendek** "
+            "menunjukkan model dengan tingkat kesalahan paling kecil."
+        )
 
     with g_right, st.container(border=True):
         st.subheader("Perbandingan Koefisien Determinasi (R²) — Mendekati 1 lebih baik")
@@ -760,6 +855,11 @@ elif page == PAGES[7]:
             cliponaxis=False,
         ))
         show(fig_r2, key=f"cmp_r2_{t_cmp}")
+        st.caption(
+            f"**Penjelasan grafik R²:** Mengukur seberapa besar proporsi variasi data aktual {t_cmp} yang berhasil "
+            "dijelaskan oleh model. **Batang yang paling tinggi (mendekati 1,0)** menandakan model paling konsisten "
+            "menangkap pola naik-turun konsentrasi polutan."
+        )
 
     guide_panel("Analisis Dampak Optimasi Hyperparameter Antar-Model", [
         "**RNN Dasar (`baseline`):** Menggunakan seluruh 11 fitur dan hyperparameter standar tanpa penyetelan otomatis.",
