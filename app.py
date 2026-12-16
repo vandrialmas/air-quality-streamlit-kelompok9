@@ -374,6 +374,14 @@ elif page == PAGES[2]:
         "GA (pop_size=24, generations=12, Ridge surrogate) memilih 6 dari 11 fitur kandidat.",
     )
     ga_cfg = info["ga_config"]
+
+    guide_panel("Penjelasan Hyperparameter Algoritma Genetika (GA)", [
+        f"**Ukuran Populasi (`pop_size = {ga_cfg['population']}`) & Generasi (`{ga_cfg['generations']}`):** Jumlah kandidat kombinasi fitur (kromosom biner 11-bit) yang dievaluasi pada setiap siklus evolusi.",
+        f"**Tournament Selection (`k = {ga_cfg['tournament_k']}`):** Memilih {ga_cfg['tournament_k']} kromosom secara acak lalu mengambil kandidat dengan *fitness* terbaik untuk menjadi induk (*parent*).",
+        f"**Crossover Rate (`pc = {ga_cfg['crossover_rate']}`) & Mutation Rate (`pm = {ga_cfg['mutation_rate']}`):** Peluang pertukaran kombinasi fitur antar-induk (`{ga_cfg['crossover_rate']}`) dan peluang pembalikan bit fitur secara acak (`{ga_cfg['mutation_rate']}`) agar pencarian tidak terjebak di lokal optima.",
+        f"**Evaluator `{ga_cfg['evaluator']}` + Penalti Kompleksitas:** Menggunakan regresi Ridge sebagai *surrogate model* yang cepat, ditambah penalti `{ga_cfg['complexity_penalty']} × (k/11)` agar GA lebih menyukai jumlah fitur yang ringkas namun akurat.",
+    ], expanded=True)
+
     a, b, c, d = st.columns(4)
     a.metric("Kandidat fitur", len(feature_cols))
     b.metric("Fitur lolos GA", len(selected_features))
@@ -421,6 +429,22 @@ elif page == PAGES[3]:
     choice = st.radio("Ruang fitur", ["Hasil GA (6 Fitur · Multi-Seed)", "Seluruh 11 Kanal (Seed 42)"], horizontal=True, key="pso_space")
     logs = info["pso_ga"] if choice.startswith("Hasil GA") else info["pso_full"]
     pso_cfg = info["pso_config"]
+
+    guide_panel("Penjelasan Fungsi Ke-6 Hyperparameter RNN yang Dicari PSO", [
+        "**`seq_len` (Panjang Jendela Waktu):** Jumlah jam data historis ke belakang yang dibaca model sebelum memprediksi 1 jam ke depan.",
+        "**`hidden_units` (Unit Tersembunyi):** Kapasitas neuron pada masing-masing dari 2 lapisan Elman RNN (`tanh`). Terlalu kecil membuat model *underfitting*, terlalu besar memicu *overfitting*.",
+        "**`learning_rate` (Laju Belajar Adam):** Ukuran langkah pembaruan bobot. Nilai terlalu besar membuat *loss* berosilasi, terlalu kecil membuat konvergensi lambat.",
+        "**`dropout`:** Persentase neuron yang dinonaktifkan secara acak saat pelatihan untuk mencegah model menghafal data latih (*overfitting*).",
+        "**`batch_size`:** Jumlah sampel sekuens yang diproses sekaligus sebelum bobot jaringan diperbarui dalam satu iterasi.",
+        "**`l2_reg` (Weight Decay):** Penalti regularisasi L2 pada bobot jaringan yang terlalu besar agar kurva prediksi tetap halus dan stabil pada data uji.",
+    ], expanded=True)
+
+    guide_panel("Penjelasan Parameter Internal Swarm PSO", [
+        f"**Inersia (`w = {pso_cfg['inertia_w']}`):** Menjaga momentum arah gerak partikel sebelumnya agar eksplorasi ruang pencarian tetap mulus.",
+        f"**Koefisien Kognitif (`c1 = {pso_cfg['cognitive_c1']}`):** Seberapa kuat partikel tertarik kembali menuju posisi terbaik pribadinya (*personal best / pBest*).",
+        f"**Koefisien Sosial (`c2 = {pso_cfg['social_c2']}`):** Seberapa kuat partikel tertarik mengikuti posisi terbaik seluruh kawanan (*global best / gBest*).",
+        f"**Evaluasi Cepat (`{pso_cfg['search_epochs']} epoch`):** Setiap kandidat partikel dilatih singkat selama {pso_cfg['search_epochs']} epoch untuk mengukur RMSE validasi sebelum pelatihan penuh 35 epoch.",
+    ], expanded=False)
 
     with st.container(border=True):
         st.subheader(f"Konvergensi Pencarian PSO ({choice})")
@@ -478,11 +502,26 @@ elif page == PAGES[4]:
     model = info["models"][key]
     p = model["params"]
     m_test = model["test"][t_name]
-    st.caption(
-        f"{p['seq_len']} jam × {len(model['features'])} kanal → 2-Layer RNN ({p['hidden_units']} unit tanh) → CO & NOx t+1. "
-        f"lr={p['learning_rate']} · dropout={p['dropout']} · batch_size={p['batch_size']} · l2_reg={p['l2_reg']} · "
-        f"best epoch {model['best_epoch']}."
-    )
+
+    with st.container(border=True):
+        st.subheader(f"Konfigurasi & Peran Hyperparameter Aktif — {MODELS[key]}")
+        hp1, hp2, hp3 = st.columns(3)
+        hp1.markdown(
+            f"**1. Memori & Kapasitas Arsitektur**\n"
+            f"- **`seq_len = {p['seq_len']} jam`**: Model membaca jendela {p['seq_len']} jam historis ({len(model['features'])} kanal fitur) untuk memprediksi t+1.\n"
+            f"- **`hidden_units = {p['hidden_units']}`**: Setiap lapisan dari 2-layer Elman RNN menggunakan {p['hidden_units']} neuron aktivasi `tanh`."
+        )
+        hp2.markdown(
+            f"**2. Dinamika Pelatihan (Adam)**\n"
+            f"- **`learning_rate = {p['learning_rate']}`**: Besar langkah pembaruan bobot pada setiap iterasi optimasi.\n"
+            f"- **`batch_size = {p['batch_size']}`**: Gradien dihitung dan diperbarui setiap {p['batch_size']} sampel sekuens."
+        )
+        hp3.markdown(
+            f"**3. Regularisasi & Kontrol Overfitting**\n"
+            f"- **`dropout = {p['dropout']}`**: Sebanyak {p['dropout']*100:.1f}% koneksi antar-layer dimatikan acak saat fase latih.\n"
+            f"- **`l2_reg = {p['l2_reg']}`**: Penalti *weight decay* untuk menjaga bobot jaringan tetap stabil pada data uji."
+        )
+
     mcols = st.columns(4)
     mcols[0].metric(f"MAE uji ({unit})", number(m_test["mae"]))
     mcols[1].metric(f"RMSE uji ({unit})", number(m_test["rmse"]))
@@ -576,8 +615,13 @@ elif page == PAGES[6]:
         "Gunakan blok data berurutan Colab (2004-04-25) atau unggah CSV Anda untuk memprediksi CO(GT) & NOx(GT) + PI 90%.",
     )
     model_choice = st.radio("Model inferensi aktif", FOUR_MODELS, format_func=MODELS.get, index=3, horizontal=True, key="infer_model_key")
-    req_len = int(info["models"][model_choice]["params"]["seq_len"])
-    st.caption(f"Model aktif: **{MODELS[model_choice]}** · Minimal {req_len} jam berurutan · PI 90% = ±1,645 × RMSE validasi.")
+    active_params = info["models"][model_choice]["params"]
+    req_len = int(active_params["seq_len"])
+    st.caption(
+        f"Model aktif: **{MODELS[model_choice]}** · Minimal {req_len} jam berurutan (`seq_len={req_len}`, "
+        f"`hidden_units={active_params['hidden_units']}`, `dropout={active_params['dropout']}`) · "
+        "PI 90% = ±1,645 × RMSE validasi."
+    )
 
     sample = pd.read_csv(directory / "contoh_sensor.csv")
     manual, batch = st.tabs(["Input manual (Contoh Colab)", "Unggah CSV"])
@@ -644,85 +688,82 @@ elif page == PAGES[6]:
             st.info("Masukan berubah (atau model diganti). Klik Hitung prakiraan untuk memperbarui hasil.")
 
     with batch:
-        st.download_button("Unduh contoh CSV", (directory / "contoh_sensor.csv").read_bytes(), "contoh_sensor.csv", "text/csv")
-        csv = st.file_uploader("Riwayat per jam", type="csv")
-        if csv is not None:
+        uploaded_pred = st.file_uploader(
+            "Unggah CSV berurutan per jam (format UCI atau dengan kolom timestamp)",
+            type="csv",
+            key="batch_predict_csv",
+        )
+        if uploaded_pred is not None:
             try:
-                out = forecast(BytesIO(csv.getvalue()), directory, model_key=model_choice)
-                st.dataframe(out, hide_index=True, width="stretch")
-                st.download_button("Unduh hasil prediksi CO & NOx", out.to_csv(index=False), "prakiraan_CO_NOx.csv", "text/csv")
+                batch_in = read_data(BytesIO(uploaded_pred.getvalue()), [], require_contiguous=False)
+                batch_out = forecast(batch_in.reset_index(), directory, model_key=model_choice)
+                st.success(f"Berhasil menghitung {len(batch_out):,} baris prakiraan menggunakan {MODELS[model_choice]}.")
+                st.dataframe(batch_out.round(3), hide_index=True, width="stretch")
+                st.download_button(
+                    "Unduh hasil prakiraan (.csv)",
+                    data=batch_out.to_csv(index=False).encode("utf-8"),
+                    file_name=f"prakiraan_{model_choice}.csv",
+                    mime="text/csv",
+                    type="primary",
+                    key="download_batch_csv",
+                )
             except (ValueError, TypeError, UnicodeError) as error:
                 st.error(str(error))
 
 # ==============================================================================
 # PAGE 7: PERBANDINGAN MODEL
 # ==============================================================================
-else:
+elif page == PAGES[7]:
     heading(
-        "Perbandingan 4 model + Persistensi (CO & NOx)",
-        "Hasil pengujian identik dengan tabel Step 7 Google Colab pada partisi uji complete-case (15%).",
+        "Perbandingan 4 Model & Pengaruh Hyperparameter",
+        "Evaluasi dampak seleksi fitur GA dan optimasi 6-hyperparameter PSO terhadap akurasi prediksi CO(GT) dan NOx(GT).",
     )
-    with st.expander("Ringkasan berdampingan CO(GT) vs NOx(GT)", expanded=False):
-        s_co, s_nox = st.columns(2)
-        with s_co:
-            st.markdown("**CO(GT) · mg/m³**")
-            st.dataframe(co_table_all.drop(columns=["key"]).round(4), hide_index=True, width="stretch")
-        with s_nox:
-            st.markdown("**NOx(GT) · ppb**")
-            st.dataframe(nox_table_all.drop(columns=["key"]).round(4), hide_index=True, width="stretch")
 
-    c_top1, c_top2, c_top3 = st.columns([1.25, 1.1, 1.25])
-    t_name = c_top1.radio("Target evaluasi", TARGET_NAMES, format_func=TARGET_LABELS.get, horizontal=True, key="cmp_target")
-    metric = c_top2.radio("Metrik peringkat", ["MAE", "RMSE", "R²"], horizontal=True)
-    show_pers = c_top3.checkbox("Sertakan pembanding Persistensi", value=True, key="cmp_show_pers")
+    t_cmp = st.radio("Pilih target evaluasi", TARGET_NAMES, format_func=TARGET_LABELS.get, horizontal=True, key="cmp_target")
+    unit_cmp = TARGET_UNITS[t_cmp]
+    df_full_cmp = results_table(info, t_cmp, include_persistence=True, include_hyperparams=True)
+    df_4_cmp = results_table(info, t_cmp, include_persistence=False, include_hyperparams=True)
 
-    unit = TARGET_UNITS[t_name]
-    table = results_table(info, t_name, include_persistence=show_pers, include_hyperparams=True)
-    predictions = predictions_map[t_name]
+    st.subheader(f"Tabel Komparasi Lengkap: Hyperparameter & Metrik Uji ({t_cmp})")
+    st.dataframe(
+        df_full_cmp.drop(columns=["key"]).round({
+            "lr": 5, "dropout": 3, "l2_reg": 5, "MAE": 4, "RMSE": 4, "R²": 4, "Bias": 4
+        }),
+        hide_index=True,
+        width="stretch",
+    )
 
-    ranked = table.sort_values(metric, ascending=(metric != "R²"))
-    left, right = st.columns([1.05, 1.55])
-    with left, st.container(border=True):
-        st.subheader(f"Peringkat {t_name} berdasarkan {metric}")
-        fig = figure("", 320)
-        fmt = "{:.4f}" if metric == "R²" else ("{:.3f}" if t_name == "CO(GT)" else "{:.2f}")
-        fig.add_trace(go.Bar(
-            y=ranked.Model, x=ranked[metric], orientation="h",
-            marker_color=[MODEL_COLORS.get(k, COLORS[0]) for k in ranked["key"]],
-            text=[fmt.format(v) for v in ranked[metric]], textposition="outside", cliponaxis=False,
+    g_left, g_right = st.columns(2)
+    with g_left, st.container(border=True):
+        st.subheader(f"Perbandingan RMSE ({unit_cmp}) — Lebih rendah lebih baik")
+        fig_rmse = figure(f"RMSE ({unit_cmp})", 320)
+        bar_colors = [MODEL_COLORS.get(k, COLORS[0]) for k in df_4_cmp["key"]]
+        fig_rmse.add_trace(go.Bar(
+            x=df_4_cmp["Model"],
+            y=df_4_cmp["RMSE"],
+            marker_color=bar_colors,
+            text=[f"{v:.3f}" for v in df_4_cmp["RMSE"]],
+            textposition="outside",
+            cliponaxis=False,
         ))
-        fig.update_yaxes(autorange="reversed")
-        fig.update_xaxes(title=f"{metric}" + ("" if metric == "R²" else f" ({unit})"), range=[0, float(ranked[metric].max()) * 1.45])
-        show(fig, key=f"rank_{t_name}_{metric}")
+        show(fig_rmse, key=f"cmp_rmse_{t_cmp}")
 
-    with right, st.container(border=True):
-        st.subheader(f"Hasil uji & 6 hiperparameter ({t_name})")
-        st.dataframe(table.drop(columns=["key"]).round(4), hide_index=True, width="stretch")
+    with g_right, st.container(border=True):
+        st.subheader("Perbandingan Koefisien Determinasi (R²) — Mendekati 1 lebih baik")
+        fig_r2 = figure("R² Score", 320)
+        fig_r2.add_trace(go.Bar(
+            x=df_4_cmp["Model"],
+            y=df_4_cmp["R²"],
+            marker_color=bar_colors,
+            text=[f"{v:.3f}" for v in df_4_cmp["R²"]],
+            textposition="outside",
+            cliponaxis=False,
+        ))
+        show(fig_r2, key=f"cmp_r2_{t_cmp}")
 
-    st.subheader(f"Grafik perbandingan pada periode uji ({t_name})")
-    curve_opts = FOUR_MODELS + (["persistensi"] if show_pers else [])
-    selected = st.multiselect("Kurva model", curve_opts, default=FOUR_MODELS, format_func=lambda k: MODELS.get(k, "Persistensi"), key="compare_models")
-    first, last = predictions.timestamp_target.min(), predictions.timestamp_target.max()
-    dates = st.date_input("Periode grafik", value=(first.date(), last.date()), min_value=first.date(), max_value=last.date(), key="comparison_dates")
-    if isinstance(dates, (tuple, list)) and len(dates) == 2:
-        start, end = (pd.Timestamp(dates[0]), pd.Timestamp(dates[1]) + pd.Timedelta(days=1))
-        subset = predictions[(predictions.timestamp_target >= start) & (predictions.timestamp_target < end)]
-        if subset.empty:
-            st.info("Tidak ada target uji pada periode ini. Pilih tanggal lain.")
-        else:
-            show(prediction_chart(subset, selected, MODELS, ylabel=f"{t_name} ({unit})"), key=f"cmp_line_{t_name}")
-            st.caption(f"{len(subset):,} target ditampilkan.")
-    else:
-        st.info("Pilih tanggal awal dan akhir untuk menampilkan grafik.")
-
-    pred_file = "test_predictions_co.csv" if t_name == "CO(GT)" else "test_predictions_nox.csv"
-    d1, d2 = st.columns(2)
-    d1.download_button(f"Unduh prediksi uji {t_name}", (directory / pred_file).read_bytes(), pred_file, "text/csv", width="stretch")
-    d2.download_button(f"Unduh metrik ({t_name})", table.drop(columns=["key"]).to_csv(index=False), f"metrik_{t_name.split('(')[0].lower()}.csv", "text/csv", width="stretch")
-
-st.markdown(
-    '<div class="footnote">TE2514031 · Teknik Elektro ITK · Kelompok 9<br>'
-    "Ariyo Arianto · Jhosua George Kamagi · Vandri Afli Navi Almas · Bernadt Jansen Rajagukguk</div>",
-    unsafe_allow_html=True,
-)
-st.caption("Sumber: [UCI Air Quality · DOI 10.24432/C59K5F](https://doi.org/10.24432/C59K5F)")
+    guide_panel("Analisis Dampak Optimasi Hyperparameter Antar-Model", [
+        "**RNN Dasar (`baseline`):** Menggunakan seluruh 11 fitur dan hyperparameter standar tanpa penyetelan otomatis.",
+        "**GA + RNN (`ga`):** Mempertahankan hyperparameter dasar, namun memangkas dimensi masukan dari 11 menjadi 6 fitur paling informatif untuk mengurangi *noise* sensor.",
+        "**PSO + RNN (`pso`):** Mempertahankan 11 kanal fitur, tetapi menyesuaikan `seq_len`, `hidden_units`, `learning_rate`, `dropout`, `batch_size`, dan `l2_reg` sesuai karakteristik temporal data.",
+        "**GA + PSO + RNN (`hybrid`):** Menggabungkan seleksi fitur ringkas dari GA dengan penyetelan 6 hyperparameter optimal dari PSO untuk generalisasi terbaik pada data uji.",
+    ], expanded=True)
